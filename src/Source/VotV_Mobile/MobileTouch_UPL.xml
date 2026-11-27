@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- UBT's non-distribution deploy forcibly clears ExternalFilesDir despite the project setting.
+         The existing game paks and command line live in Android/data, as in the prior working APK. -->
+    <androidManifestUpdates>
+        <loopElements tag="meta-data">
+            <setStringFromAttribute result="MobileMetadataName" tag="$" name="android:name"/>
+            <setBoolIsEqual result="IsExternalDirectoryFlag" arg1="$S(MobileMetadataName)" arg2="com.epicgames.ue4.GameActivity.bUseExternalFilesDir"/>
+            <if condition="IsExternalDirectoryFlag">
+                <true><addAttribute tag="$" name="android:value" value="true"/></true>
+            </if>
+            <!-- Vulkan/OpenGL ES dual-path notes (UE 4.27):
+                 1) GameActivity.java reads com.epicgames.ue4.GameActivity.bSupportsVulkan only for SRC_VulkanAvailable
+                    telemetry/profile variables; native Vulkan probing reads android.hardware.vulkan.version regardless.
+                 2) Native RHI selection in AndroidPlatformMisc.cpp checks INI [AndroidRuntimeSettings]
+                    bSupportsVulkan / bSupportsVulkanSM5 (and r.Android.DisableVulkanSupport / DisableVulkanSM5Support)
+                    and automatically disables Vulkan whenever -opengl or -gl is present on UE4CommandLine.txt.
+                 3) Do NOT force android:value="false" here, otherwise SM5 (-vulkan + bSupportsVulkanSM5=True)
+                    incorrectly reports SRC_VulkanAvailable=false while Forward fallback (-opengl) already suppresses
+                    Vulkan via the command line without conflicting with AndroidManifest metadata. -->
+        </loopElements>
+        <addPermission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
+    </androidManifestUpdates>
+    <!-- UE4's Gradle plugin needs DX; keep modern SDK tools intact for other projects. -->
+    <buildGradleAdditions>
+        <insert>
+android {
+    buildToolsVersion '29.0.2'
+}
+        </insert>
+    </buildGradleAdditions>
+    <!-- UE 4.27 Shipping overrides GFilePathBase to GInternalFilePath inside nativeSetGlobalActivity
+         even when bUseExternalFilesDir=true. Restore GExternalFilePath before nativeResumeMainInit()
+         unblocks AndroidMain -> InitCommandLine / GetFileBasePath so cooked paks & UE4CommandLine.txt
+         in Android/data/com.votv.probe/files/UE4Game/VotV load in Shipping builds too. -->
+    <gameActivityClassAdditions>
+        <insert>
+public native void nativeVotvForceExternalFilePathBase();
+        </insert>
+    </gameActivityClassAdditions>
+    <gameActivityOnCreateAdditions>
+        <insert>
+if (UseExternalFilesDir)
+{
+    nativeVotvForceExternalFilePathBase();
+}
+        </insert>
+    </gameActivityOnCreateAdditions>
+</root>

@@ -1,0 +1,115 @@
+{
+    "FileVersion":  3,
+    "EngineAssociation":  "4.27",
+    "Category":  "Games",
+    "Description":  "Android probe: original pak + reconstructed natives",
+    "Modules":  [
+                    {
+                        "Name":  "MSC_Record",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "Default"
+                    },
+                    {
+                        "Name":  "NativeFunctionLibrary",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "Default"
+                    },
+                    {
+                        "Name":  "RyRuntime",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "Default"
+                    },
+                    {
+                        "Name":  "VotV_Mobile",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "Default"
+                    },
+                    {
+                        "Name":  "VotV_Coop",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "Default"
+                    }
+                ],
+    "Plugins":  [
+                    {
+                        "Name":  "PythonScriptPlugin",
+                        "Enabled":  false
+                    },
+                    {
+                        "Name":  "EditorScriptingUtilities",
+                        "Enabled":  false
+                    },
+                    {
+                        "Name":  "AudioSynesthesia",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "BlueprintFileUtils",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "FileSDK",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "JSONParser",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "LowEntryEncryption",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "LowEntryExtendedStandardLibrary",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "RealTimeImport",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "RuntimeAudioImporter",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "RuntimeFilesDownloader",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "SortPlugin",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "VictoryBPLibrary",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "RHIManager",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "VotV",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "HLSLMaterialRuntime",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "Water",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "ApexDestruction",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "ControlRig",
+                        "Enabled":  true
+                    },
+                    {
+                        "Name":  "WebBrowserWidget",
+                        "Enabled":  true
+                    }
+                ]
+}
