@@ -43,7 +43,7 @@
 
 ## Android: автоматическая установка
 
-1. Скачайте **все 9 бинарных файлов** из Release: APK и 8 PAK, а также `install_android.ps1`, `install_android.cmd`, `SHA256SUMS.txt`. Положите их в одну папку, например `C:\Games\VotV-Android`. Не используйте архив исходников вместо релизных файлов.
+1. Скачайте **все 9 бинарных файлов** из Release: APK и 8 PAK, а также `UE4CommandLine.txt`, `install_android.ps1`, `install_android.cmd`, `SHA256SUMS.txt`. Положите их в одну папку, например `C:\Games\VotV-Android`. Не используйте архив исходников вместо релизных файлов.
 2. Подключите и разблокируйте один телефон, разрешите отладку USB. Дважды щёлкните `install_android.cmd`. Укажите папку распакованной ПК-игры, когда появится запрос.
 3. Дождитесь окончания проверки и копирования. Откройте **VotV Probe** на телефоне. Первая компиляция шейдеров может занять время.
 
@@ -55,7 +55,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_android.ps1 -R
 
 Из клона репозитория передайте `-ReleaseDir` с отдельно скачанными бинарниками. Поддерживаются и плоская папка, и структура `apk/` + `paks/`. При нескольких устройствах добавьте `-Serial <серийный_номер>`; можно передать `-AdbPath`.
 
-Установщик проверяет SHA-256 APK и всех патчей до установки, использует `adb install -r`, останавливает приложение и переносит **исходный PAK + все релизные PAK**. Копирование идёт через `/data/local/tmp`, затем `adb shell cp`, проверку размера и переименование. Это обходит наблюдавшийся сбой `remote fchown failed` при прямом `adb push` в `Android/data`. Установщик не удаляет сохранения и не выполняет `uninstall`/`pm clear`. При отличающейся подписи APK обновление остановится; не удаляйте приложение без резервной копии сохранений.
+Установщик проверяет SHA-256 APK, всех патчей и `UE4CommandLine.txt` до установки, использует `adb install -r`, останавливает приложение и переносит **исходный PAK + все релизные PAK**. Копирование идёт через `/data/local/tmp`, затем `adb shell cp`, проверку размера и переименование. Это обходит наблюдавшийся сбой `remote fchown failed` при прямом `adb push` в `Android/data`. В корень `UE4Game/VotV` устанавливается существовавший файл запуска SM5 из сохранённого локального материала от 26.11.2026; прежний `UE4CommandLine.txt`, если он есть, сохраняется рядом с суффиксом `.previous-<id>`. Этот файл необходим: в APK он отсутствует, а базовый PAK содержит настройки ES3.1. Установщик не удаляет сохранения и не выполняет `uninstall`/`pm clear`. При отличающейся подписи APK обновление остановится; не удаляйте приложение без резервной копии сохранений.
 
 Если Android запрещает и `shell cp` в `Android/data`, скрипт остановится с ошибкой. Автоматический обход ограничений прошивки/root не применяется. Свои дополнительные PAK в релизной папке должны иметь записи в локальном `SHA256SUMS.txt`; сторонние моды из папки ПК-игры не подхватываются.
 
@@ -85,6 +85,17 @@ foreach ($file in $files) {
     adb shell "rm -f '$tmp'"
 }
 adb shell rmdir /data/local/tmp/votv-manual
+
+# Обязательный файл запуска из того же Release; существующий файл сначала сохраните.
+$phoneRoot = '/sdcard/Android/data/com.votv.probe/files/UE4Game/VotV'
+$backupId = [Guid]::NewGuid().ToString('N')
+adb shell "if [ -f '$phoneRoot/UE4CommandLine.txt' ]; then cp '$phoneRoot/UE4CommandLine.txt' '$phoneRoot/UE4CommandLine.txt.previous-$backupId'; fi"
+if ($LASTEXITCODE -ne 0) { throw 'command line backup failed' }
+adb push .\UE4CommandLine.txt /data/local/tmp/votv-commandline.txt
+if ($LASTEXITCODE -ne 0) { throw 'command line push failed' }
+adb shell "cp /data/local/tmp/votv-commandline.txt '$phoneRoot/UE4CommandLine.txt'"
+if ($LASTEXITCODE -ne 0) { throw 'command line copy failed' }
+adb shell rm -f /data/local/tmp/votv-commandline.txt
 ```
 
 Копируйте весь набор: `SM5_8` дополняет `SM5_7`, а не заменяет его. Не меняйте суффиксы и имена PAK: они задают приоритет патчей. Папки `Saved/SaveGames` не трогайте.
@@ -118,6 +129,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_pc_ru.ps1 -PcP
 | `VotV-ScriptCPU_1_P.pak` | Патч скриптового выполнения |
 | `install_android.ps1`, `install_android.cmd`, `install_pc_ru.ps1` | Установщики Windows |
 | `SHA256SUMS.txt` | Контрольные суммы бинарников и установщиков |
+| `UE4CommandLine.txt` | Существовавший файл запуска preLoad с Vulkan SM5; нужен и при ручной установке |
 
 ## Исходники и сборка
 

@@ -50,6 +50,7 @@ try {
     $abi = (Invoke-Adb -Arguments @('shell','getprop ro.product.cpu.abilist') | Out-String).Trim()
     if ($sdk -lt 26 -or $abi -notmatch 'arm64-v8a') { throw 'This APK requires Android 8.0+ and an ARM64 Android userspace.' }
     $apk = Get-ReleaseFile 'VotV-Android-Shipping-arm64.apk'
+    $startup = Get-ReleaseFile 'UE4CommandLine.txt'
     $requiredPaks = @('VotV-AndroidProbe_P.pak','VotV-Fix_10_P.pak','VotV-Fix_11_P.pak','VotV-Fix_12_P.pak','VotV-RenderStart_SM5_7_P.pak','VotV-RenderStart_SM5_8_P.pak','VotV-RussianFull_99_P.pak','VotV-ScriptCPU_1_P.pak')
     $patches = @($requiredPaks | ForEach-Object { Get-ReleaseFile $_ })
     # Include additional PAKs placed alongside the release, never take mods from the PC game's folder.
@@ -70,7 +71,7 @@ try {
     foreach ($line in Get-Content -LiteralPath $manifest) {
         if ($line -match '^([A-Fa-f0-9]{64})\s+\*?(.+)$') { $hashes[$matches[2]] = $matches[1] }
     }
-    foreach ($file in @($apk) + $patches) {
+    foreach ($file in @($apk,$startup) + $patches) {
         $name = Split-Path -Leaf $file
         if (-not $hashes.ContainsKey($name)) { throw "No release checksum for $name. Use a matching manifest for additional PAKs." }
         Write-Host "Verifying $name..."
@@ -87,7 +88,7 @@ try {
     if (-not $original) { $original = Find-Original (Read-Host 'Path to extracted official PC game folder (or VotV-WindowsNoEditor.pak)') }
     if (-not $original) { throw 'Original PAK not found. Get the PC game yourself from https://mrdrnose.itch.io/votv' }
     # Local staging doubles the largest file temporarily. Check BEFORE installing anything.
-    $allFiles = @($original) + $patches
+    $allFiles = @($original) + $patches + @($startup)
     $sizes = @($allFiles | ForEach-Object { (Get-Item -LiteralPath $_).Length })
     $requiredBytes = ($sizes | Measure-Object -Sum).Sum + ($sizes | Measure-Object -Maximum).Maximum + 512MB
     $df = (Invoke-Adb -Arguments @('shell','df -k /data/local/tmp') | Out-String).Trim() -split '\r?\n'
@@ -97,13 +98,15 @@ try {
     } else { Write-Warning ('Could not read free storage. Allow at least {0:N1} GiB for this installation.' -f ($requiredBytes/1GB)) }
     $id = [Guid]::NewGuid().ToString('N')
     $temporary = "/data/local/tmp/votv-install-$id"
-    $destination = '/sdcard/Android/data/com.votv.probe/files/UE4Game/VotV/VotV/Content/Paks'
+    $phoneRoot = '/sdcard/Android/data/com.votv.probe/files/UE4Game/VotV'
+    $pakDestination = "$phoneRoot/VotV/Content/Paks"
     Write-Host 'Installing APK with data preservation (adb install -r)...'
     Invoke-Adb -Arguments @('install','-r',$apk)
     Invoke-Adb -Arguments @('shell','am force-stop com.votv.probe')
-    Invoke-Adb -Arguments @('shell',"mkdir -p '$destination' '$temporary'")
+    Invoke-Adb -Arguments @('shell',"mkdir -p '$pakDestination' '$temporary'")
     foreach ($file in $allFiles) {
         $name = Split-Path -Leaf $file
+        $destination = if ($name -eq 'UE4CommandLine.txt') { $phoneRoot } else { $pakDestination }
         $staged = "$temporary/$name"
         $pending = "$destination/$name.installing-$id"
         try {
@@ -112,6 +115,9 @@ try {
             Invoke-Adb -Arguments @('shell',"cp '$staged' '$pending'")
             $remoteSize = (Invoke-Adb -Arguments @('shell',"stat -c %s '$pending'") | Out-String).Trim()
             if ($remoteSize -ne [string](Get-Item -LiteralPath $file).Length) { throw "Device size mismatch: $name" }
+            if ($name -eq 'UE4CommandLine.txt') {
+                Invoke-Adb -Arguments @('shell',"if [ -f '$destination/$name' ]; then cp '$destination/$name' '$destination/$name.previous-$id'; fi")
+            }
             Invoke-Adb -Arguments @('shell',"mv -f '$pending' '$destination/$name'")
         } finally {
             # Only our own temporary files; never remove app data, saves or other PAKs.
@@ -119,7 +125,7 @@ try {
         }
     }
     & $AdbPath @deviceArgs shell "rmdir '$temporary'" | Out-Null
-    Write-Host "Installed $($allFiles.Count) PAKs; device file sizes verified. Launch VotV Probe on the phone."
+    Write-Host "Installed $($patches.Count + 1) PAKs and UE4CommandLine.txt; device file sizes verified. Launch VotV Probe on the phone."
     Write-Host 'First shader compilation can take time. Existing saves were not deleted.'
     exit 0
 } catch {
