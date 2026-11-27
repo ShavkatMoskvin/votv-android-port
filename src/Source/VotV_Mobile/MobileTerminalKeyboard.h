@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MobileLocalization.h"
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
 #include "Framework/Application/SlateApplication.h"
@@ -156,8 +157,8 @@ public:
 	virtual FText GetHintText() const override
 	{
 		return IsPasswordLockTarget(InputTarget.Get())
-			? FText::FromString(TEXT("Пин-код"))
-			: FText::FromString(TEXT("Команда терминала"));
+			? FText::FromString(VotvMobText(TEXT("Пин-код"), TEXT("PIN code")))
+			: FText::FromString(VotvMobText(TEXT("Команда терминала"), TEXT("Terminal command")));
 	}
 	virtual EKeyboardType GetVirtualKeyboardType() const override
 	{

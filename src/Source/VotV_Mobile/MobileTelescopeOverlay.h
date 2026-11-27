@@ -4,6 +4,7 @@
 #include "Blueprint/UserWidget.h"
 #include "MobileRenderCandidates.h"
 #include "MobilePerformanceProbe.h"
+#include "MobileLocalization.h"
 #include "Components/Image.h"
 #include "Components/SceneCaptureComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
@@ -347,9 +348,28 @@ private:
 					];
 				if (!Btn.SubLabel.IsEmpty())
 				{
+					const FString Sub = Btn.SubLabel;
+					const bool bIsExit = Btn.bExit;
 					Box->AddSlot().AutoHeight().HAlign(HAlign_Center)
 					[
-						SNew(STextBlock).Text(FText::FromString(Btn.SubLabel)).Font(SubFont)
+						SNew(STextBlock)
+						.Text_Lambda([Sub, bIsExit]()
+						{
+							if (bIsExit || Sub == TEXT("\x0412\x042B\x0425\x041E\x0414"))
+							{
+								return FText::FromString(VotvMobText(TEXT("\x0412\x042B\x0425\x041E\x0414"), TEXT("EXIT")));
+							}
+							if (Sub == TEXT("\x0417\x0423\x041C"))
+							{
+								return FText::FromString(VotvMobText(TEXT("\x0417\x0423\x041C"), TEXT("ZOOM")));
+							}
+							if (Sub == TEXT("\x041E\x0422\x0414"))
+							{
+								return FText::FromString(VotvMobText(TEXT("\x041E\x0422\x0414"), TEXT("OUT")));
+							}
+							return FText::FromString(Sub);
+						})
+						.Font(SubFont)
 						.ColorAndOpacity(Btn.bExit ? FLinearColor(1.0f, 0.65f, 0.08f) : FLinearColor(0.84f, 0.78f, 0.59f))
 					];
 				}

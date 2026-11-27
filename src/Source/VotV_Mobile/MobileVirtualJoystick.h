@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "MobileLocalization.h"
 #include "Fonts/FontMeasure.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Rendering/DrawElements.h"
@@ -186,7 +187,9 @@ public:
 			const FSlateFontInfo LabelFont = FontAttr.IsSet()
 				? FontAttr.Get()
 				: FCoreStyle::GetDefaultFontStyle("Bold", 12);
-			const FString Label = bFloating ? TEXT("ДЖОЙСТИК (ПЛАВ.)") : TEXT("ДЖОЙСТИК (ФИКС.)");
+			const FString Label = bFloating
+				? VotvMobText(TEXT("ДЖОЙСТИК (ПЛАВ.)"), TEXT("JOYSTICK (FLOAT)"))
+				: VotvMobText(TEXT("ДЖОЙСТИК (ФИКС.)"), TEXT("JOYSTICK (FIXED)"));
 			if (WhiteBrush && FSlateApplication::IsInitialized())
 			{
 				const FVector2D TextSize = FSlateApplication::Get().GetRenderer()->GetFontMeasureService()->Measure(Label, LabelFont);

@@ -1,4 +1,5 @@
 #include "MobileTouchInput.h"
+#include "MobileLocalization.h"
 #include "MobilePerformanceProbe.h"
 #include "VotV_Mobile.h"
 #include "MobileTouchIcons.h"
@@ -37,11 +38,13 @@ DEFINE_LOG_CATEGORY_STATIC(LogVotVTouch, Log, All);
 
 FMobileTouchInput::FMobileTouchInput()
 {
-	auto AddAction = [this](const TCHAR* Label, const TCHAR* KeyLabel, const FKey& Key, float X, float Y, bool bAllowInUI = false, FVector2D CustomSize = FVector2D(74, 72), bool bExtra = false)
+	auto AddAction = [this](const TCHAR* RuLabel, const TCHAR* EnLabel, const TCHAR* RuKeyLabel, const TCHAR* EnKeyLabel, const FKey& Key, float X, float Y, bool bAllowInUI = false, FVector2D CustomSize = FVector2D(74, 72), bool bExtra = false)
 	{
 		FActionButton Button;
-		Button.Label = Label;
-		Button.KeyLabel = KeyLabel;
+		Button.Label = RuLabel;
+		Button.EnLabel = EnLabel;
+		Button.KeyLabel = RuKeyLabel;
+		Button.EnKeyLabel = EnKeyLabel;
 		Button.Key = Key;
 		Button.LayoutName = Key.ToString();
 		Button.Anchor = FVector2D(X, Y);
@@ -54,31 +57,31 @@ FMobileTouchInput::FMobileTouchInput()
 	};
 	// Exact original DefaultInput.ini bindings; clean non-overlapping v5 tactile HUD layout.
 	// Primary right-hand action cluster
-	AddAction(TEXT("ВЗАИМ"), TEXT("E"), EKeys::E, 0.935f, 0.56f, false, FVector2D(78, 76));
-	AddAction(TEXT("ПРЫЖ"), TEXT("Spc"), EKeys::SpaceBar, 0.855f, 0.72f, false, FVector2D(74, 72));
-	AddAction(TEXT("ПРИС"), TEXT("Ctrl"), EKeys::LeftControl, 0.935f, 0.72f, false, FVector2D(74, 72));
-	AddAction(TEXT(""), TEXT("ЛКМ"), EKeys::LeftMouseButton, 0.775f, 0.56f, false, FVector2D(74, 72));
-	AddAction(TEXT("РУКА"), TEXT("R"), EKeys::R, 0.775f, 0.72f, false, FVector2D(74, 72));
-	AddAction(TEXT(""), TEXT("ПКМ"), EKeys::RightMouseButton, 0.855f, 0.56f, false, FVector2D(74, 72));
-	AddAction(TEXT(""), TEXT("+"), EKeys::MouseScrollUp, 0.705f, 0.575f, true, FVector2D(54, 54));
-	AddAction(TEXT(""), TEXT("−"), EKeys::MouseScrollDown, 0.705f, 0.715f, true, FVector2D(54, 54));
-	AddAction(TEXT("БЕГ"), TEXT("Shift"), EKeys::LeftShift, 0.895f, 0.875f, false, FVector2D(156, 50));
+	AddAction(TEXT("ВЗАИМ"), TEXT("USE"), TEXT("E"), TEXT("E"), EKeys::E, 0.935f, 0.56f, false, FVector2D(78, 76));
+	AddAction(TEXT("ПРЫЖ"), TEXT("JMP"), TEXT("Spc"), TEXT("Spc"), EKeys::SpaceBar, 0.855f, 0.72f, false, FVector2D(74, 72));
+	AddAction(TEXT("ПРИС"), TEXT("CRCH"), TEXT("Ctrl"), TEXT("Ctrl"), EKeys::LeftControl, 0.935f, 0.72f, false, FVector2D(74, 72));
+	AddAction(TEXT(""), TEXT(""), TEXT("ЛКМ"), TEXT("LMB"), EKeys::LeftMouseButton, 0.775f, 0.56f, false, FVector2D(74, 72));
+	AddAction(TEXT("РУКА"), TEXT("HOLD"), TEXT("R"), TEXT("R"), EKeys::R, 0.775f, 0.72f, false, FVector2D(74, 72));
+	AddAction(TEXT(""), TEXT(""), TEXT("ПКМ"), TEXT("RMB"), EKeys::RightMouseButton, 0.855f, 0.56f, false, FVector2D(74, 72));
+	AddAction(TEXT(""), TEXT(""), TEXT("+"), TEXT("+"), EKeys::MouseScrollUp, 0.705f, 0.575f, true, FVector2D(54, 54));
+	AddAction(TEXT(""), TEXT(""), TEXT("−"), TEXT("−"), EKeys::MouseScrollDown, 0.705f, 0.715f, true, FVector2D(54, 54));
+	AddAction(TEXT("БЕГ"), TEXT("RUN"), TEXT("Shift"), TEXT("Shift"), EKeys::LeftShift, 0.895f, 0.875f, false, FVector2D(156, 50));
 	ActionButtons.Last().LayoutName = TEXT("ShiftRight");
 
 	// Top-right utility bar (positioned cleanly below top-right FPS readout & hotbar)
-	AddAction(TEXT("СОХР"), TEXT("F5"), EKeys::F5, 0.635f, 0.135f, false, FVector2D(60, 54));
-	AddAction(TEXT("ИНВ"), TEXT("Tab"), EKeys::Tab, 0.700f, 0.135f, true, FVector2D(60, 54));
-	AddAction(TEXT("СВЕТ"), TEXT("F"), EKeys::F, 0.765f, 0.135f, false, FVector2D(60, 54));
-	AddAction(TEXT("ЗУМ"), TEXT("X"), EKeys::X, 0.830f, 0.135f, false, FVector2D(60, 54));
-	AddAction(TEXT("КЛАВ"), TEXT("ABC"), EKeys::Virtual_Accept, 0.895f, 0.135f, true, FVector2D(60, 54));
-	AddAction(TEXT("МЕНЮ"), TEXT("Esc"), EKeys::Escape, 0.958f, 0.135f, true, FVector2D(60, 54));
+	AddAction(TEXT("СОХР"), TEXT("SAVE"), TEXT("F5"), TEXT("F5"), EKeys::F5, 0.635f, 0.135f, false, FVector2D(60, 54));
+	AddAction(TEXT("ИНВ"), TEXT("INV"), TEXT("Tab"), TEXT("Tab"), EKeys::Tab, 0.700f, 0.135f, true, FVector2D(60, 54));
+	AddAction(TEXT("СВЕТ"), TEXT("LGT"), TEXT("F"), TEXT("F"), EKeys::F, 0.765f, 0.135f, false, FVector2D(60, 54));
+	AddAction(TEXT("ЗУМ"), TEXT("ZOOM"), TEXT("X"), TEXT("X"), EKeys::X, 0.830f, 0.135f, false, FVector2D(60, 54));
+	AddAction(TEXT("КЛАВ"), TEXT("KBD"), TEXT("ABC"), TEXT("ABC"), EKeys::Virtual_Accept, 0.895f, 0.135f, true, FVector2D(60, 54));
+	AddAction(TEXT("МЕНЮ"), TEXT("MENU"), TEXT("Esc"), TEXT("Esc"), EKeys::Escape, 0.958f, 0.135f, true, FVector2D(60, 54));
 
 	// Optional extra bindings row (compact top-center-left strip when enabled)
-	AddAction(TEXT(""), TEXT("Alt"), EKeys::LeftAlt, 0.31f, 0.135f, false, FVector2D(54, 52), true);
-	AddAction(TEXT(""), TEXT("Q"), EKeys::Q, 0.37f, 0.135f, false, FVector2D(54, 52), true);
-	AddAction(TEXT(""), TEXT("C"), EKeys::C, 0.43f, 0.135f, false, FVector2D(54, 52), true);
-	AddAction(TEXT(""), TEXT("СКМ"), EKeys::MiddleMouseButton, 0.49f, 0.135f, false, FVector2D(54, 52), true);
-	AddAction(TEXT(""), TEXT("Ввод"), EKeys::Enter, 0.55f, 0.135f, false, FVector2D(56, 52), true);
+	AddAction(TEXT(""), TEXT(""), TEXT("Alt"), TEXT("Alt"), EKeys::LeftAlt, 0.31f, 0.135f, false, FVector2D(54, 52), true);
+	AddAction(TEXT(""), TEXT(""), TEXT("Q"), TEXT("Q"), EKeys::Q, 0.37f, 0.135f, false, FVector2D(54, 52), true);
+	AddAction(TEXT(""), TEXT(""), TEXT("C"), TEXT("C"), EKeys::C, 0.43f, 0.135f, false, FVector2D(54, 52), true);
+	AddAction(TEXT(""), TEXT(""), TEXT("СКМ"), TEXT("MMB"), EKeys::MiddleMouseButton, 0.49f, 0.135f, false, FVector2D(54, 52), true);
+	AddAction(TEXT(""), TEXT(""), TEXT("Ввод"), TEXT("Ent"), EKeys::Enter, 0.55f, 0.135f, false, FVector2D(56, 52), true);
 
 	DeactivateHandle = FCoreDelegates::ApplicationWillDeactivateDelegate.AddRaw(this, &FMobileTouchInput::Suspend);
 	BackgroundHandle = FCoreDelegates::ApplicationWillEnterBackgroundDelegate.AddRaw(this, &FMobileTouchInput::Suspend);
@@ -345,8 +348,12 @@ void FMobileTouchInput::UpdateActionOverlay(APlayerController* PC)
 
 		for (FActionButton& Button : ActionButtons)
 		{
-			const bool bHasLabel = !Button.Label.IsEmpty();
+			const bool bHasLabel = !Button.Label.IsEmpty() || !Button.EnLabel.IsEmpty();
 			const bool bWideBar = Button.Size.X > Button.Size.Y * 1.5f;
+			const FString RuLabel = Button.Label;
+			const FString EnLabel = Button.EnLabel;
+			const FString RuKeyLabel = Button.KeyLabel;
+			const FString EnKeyLabel = Button.EnKeyLabel;
 			TSharedRef<SWidget> InnerContent = bWideBar
 				? StaticCastSharedRef<SWidget>(
 					SNew(SHorizontalBox)
@@ -356,7 +363,9 @@ void FMobileTouchInput::UpdateActionOverlay(APlayerController* PC)
 					]
 					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 5, 0)
 					[
-						SNew(STextBlock).Text(FText::FromString(Button.Label)).Font(ActionFont)
+						SNew(STextBlock)
+						.Text_Lambda([Alive, RuLabel, EnLabel]() { return *Alive ? FText::FromString(VotvMobText(*RuLabel, *EnLabel)) : FText::GetEmpty(); })
+						.Font(ActionFont)
 						.ColorAndOpacity(FLinearColor(0.88f, 0.82f, 0.63f))
 					]
 					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
@@ -365,7 +374,9 @@ void FMobileTouchInput::UpdateActionOverlay(APlayerController* PC)
 						[
 							SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(FLinearColor(0.03f, 0.03f, 0.025f)).Padding(FMargin(4, 1))
 							[
-								SNew(STextBlock).Text(FText::FromString(Button.KeyLabel)).Font(KeyFont)
+								SNew(STextBlock)
+								.Text_Lambda([Alive, RuKeyLabel, EnKeyLabel]() { return *Alive ? FText::FromString(VotvMobText(*RuKeyLabel, *EnKeyLabel)) : FText::GetEmpty(); })
+								.Font(KeyFont)
 								.ColorAndOpacity(FLinearColor(0.95f, 0.89f, 0.72f))
 							]
 						]
@@ -381,7 +392,9 @@ void FMobileTouchInput::UpdateActionOverlay(APlayerController* PC)
 						SNew(SHorizontalBox)
 						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, bHasLabel ? 3 : 0, 0)
 						[
-							SNew(STextBlock).Text(FText::FromString(Button.Label)).Font(ActionFont)
+							SNew(STextBlock)
+							.Text_Lambda([Alive, RuLabel, EnLabel]() { return *Alive ? FText::FromString(VotvMobText(*RuLabel, *EnLabel)) : FText::GetEmpty(); })
+							.Font(ActionFont)
 							.Visibility(bHasLabel ? EVisibility::HitTestInvisible : EVisibility::Collapsed)
 							.ColorAndOpacity(Button.Key == EKeys::E ? FLinearColor(1.0f, 0.65f, 0.08f) : FLinearColor(0.84f, 0.78f, 0.59f))
 						]
@@ -391,7 +404,9 @@ void FMobileTouchInput::UpdateActionOverlay(APlayerController* PC)
 							[
 								SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(FLinearColor(0.025f, 0.025f, 0.02f)).Padding(FMargin(3, 0))
 								[
-									SNew(STextBlock).Text(FText::FromString(Button.KeyLabel)).Font(KeyFont)
+									SNew(STextBlock)
+									.Text_Lambda([Alive, RuKeyLabel, EnKeyLabel]() { return *Alive ? FText::FromString(VotvMobText(*RuKeyLabel, *EnKeyLabel)) : FText::GetEmpty(); })
+									.Font(KeyFont)
 									.ColorAndOpacity(FLinearColor(0.95f, 0.88f, 0.70f))
 								]
 							]
@@ -439,7 +454,7 @@ void FMobileTouchInput::UpdateActionOverlay(APlayerController* PC)
 					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 14, 0)
 					[
 						SNew(STextBlock)
-						.Text(FText::FromString(TEXT("Перетащите кнопки или джойстик")))
+						.Text_Lambda([Alive]() { return *Alive ? FText::FromString(VotvMobText(TEXT("Перетащите кнопки или джойстик"), TEXT("Drag buttons or joystick"))) : FText::GetEmpty(); })
 						.Font_Lambda([this, Alive]() { return *Alive ? SettingsFont : FCoreStyle::GetDefaultFontStyle("Bold", 12); })
 						.ColorAndOpacity(FLinearColor(0.95f, 0.88f, 0.70f, 1.0f))
 					]
@@ -449,7 +464,7 @@ void FMobileTouchInput::UpdateActionOverlay(APlayerController* PC)
 						.ContentPadding(FMargin(12, 4))
 						.OnClicked_Lambda([this, Alive, DoneBtnStyle]() { if (*Alive) { ResetSettings(); } return FReply::Handled(); })
 						[
-							SNew(STextBlock).Text(FText::FromString(TEXT("Сброс")))
+							SNew(STextBlock).Text_Lambda([Alive]() { return *Alive ? FText::FromString(VotvMobText(TEXT("Сброс"), TEXT("Reset"))) : FText::GetEmpty(); })
 							.Font_Lambda([this, Alive]() { return *Alive ? SettingsButtonFont : FCoreStyle::GetDefaultFontStyle("Bold", 12); })
 							.ColorAndOpacity_Lambda([this, Alive]() { return *Alive ? SettingsButtonTextColor : FSlateColor(FLinearColor::White); })
 						]
@@ -460,7 +475,7 @@ void FMobileTouchInput::UpdateActionOverlay(APlayerController* PC)
 						.ContentPadding(FMargin(16, 4))
 						.OnClicked_Lambda([this, Alive, DoneBtnStyle]() { if (*Alive) { FinishLayoutEditing(); } return FReply::Handled(); })
 						[
-							SNew(STextBlock).Text(FText::FromString(TEXT("Готово")))
+							SNew(STextBlock).Text_Lambda([Alive]() { return *Alive ? FText::FromString(VotvMobText(TEXT("Готово"), TEXT("Done"))) : FText::GetEmpty(); })
 							.Font_Lambda([this, Alive]() { return *Alive ? SettingsButtonFont : FCoreStyle::GetDefaultFontStyle("Bold", 12); })
 							.ColorAndOpacity_Lambda([this, Alive]() { return *Alive ? SettingsButtonTextColor : FSlateColor(FLinearColor::White); })
 						]

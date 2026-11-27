@@ -20,7 +20,17 @@
                     Vulkan via the command line without conflicting with AndroidManifest metadata. -->
         </loopElements>
         <addPermission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
+        <addElements tag="application">
+            <activity android:name="com.votv.probe.VotVPhoneSetupActivity"
+                      android:label="VotV Mobile Setup"
+                      android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="mcc|mnc|uiMode|density|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard"/>
+        </addElements>
     </androidManifestUpdates>
+    <resourceCopies>
+        <copyDir src="$S(PluginDir)/Android" dst="$S(BuildDir)"/>
+    </resourceCopies>
     <!-- UE4's Gradle plugin needs DX; keep modern SDK tools intact for other projects. -->
     <buildGradleAdditions>
         <insert>
@@ -44,6 +54,8 @@ if (UseExternalFilesDir)
 {
     nativeVotvForceExternalFilePathBase();
 }
+com.votv.probe.VotVPhoneSetupActivity.ensureCommandLineAsset(this);
+HasAllFiles = com.votv.probe.VotVPhoneSetupActivity.areAllRequiredFilesPresent(this);
         </insert>
     </gameActivityOnCreateAdditions>
 </root>

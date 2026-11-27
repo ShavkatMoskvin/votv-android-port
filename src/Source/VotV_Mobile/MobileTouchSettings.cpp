@@ -1,4 +1,5 @@
 #include "MobileTouchInput.h"
+#include "MobileLocalization.h"
 #include "VotV_Mobile.h"
 #include "MobileSettingsHook.h"
 #include "MobileRenderCandidates.h"
@@ -542,15 +543,19 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 		}
 	}
 
-	const bool bUiBuilt = NativeSettingsHost.IsValid() && NativeSettingsOwner.Get() == Owner && NativeSettingsHost->GetParent();
-	const bool bGfxBuilt = NativeGraphicsHost.IsValid() && NativeSettingsOwner.Get() == Owner && NativeGraphicsHost->GetParent();
+	const bool bCurrentRussian = IsVotvRussianLanguage();
+	const bool bLangChanged = (bSettingsPanelRussian != bCurrentRussian);
+	const bool bUiBuilt = !bLangChanged && NativeSettingsHost.IsValid() && NativeSettingsOwner.Get() == Owner && NativeSettingsHost->GetParent();
+	const bool bGfxBuilt = !bLangChanged && NativeGraphicsHost.IsValid() && NativeSettingsOwner.Get() == Owner && NativeGraphicsHost->GetParent();
 	if (!bUiBuilt && NativeSettingsHost.IsValid())
 	{
+		if (UPanelWidget* Parent = NativeSettingsHost->GetParent()) { Parent->RemoveChild(NativeSettingsHost.Get()); }
 		NativeSettingsHost->SetContent(SNullWidget::NullWidget);
 		NativeSettingsHost.Reset();
 	}
 	if (!bGfxBuilt && NativeGraphicsHost.IsValid())
 	{
+		if (UPanelWidget* Parent = NativeGraphicsHost->GetParent()) { Parent->RemoveChild(NativeGraphicsHost.Get()); }
 		NativeGraphicsHost->SetContent(SNullWidget::NullWidget);
 		NativeGraphicsHost.Reset();
 	}
@@ -760,7 +765,9 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 						}
 						return FText::FromString(bPercent
 							? FString::Printf(TEXT("%d%%"), FMath::RoundToInt(Cur * 100))
-							: FString::Printf(TEXT("%d/с"), FMath::RoundToInt(Cur)));
+							: (IsVotvRussianLanguage()
+								? FString::Printf(TEXT("%d/с"), FMath::RoundToInt(Cur))
+								: FString::Printf(TEXT("%d/s"), FMath::RoundToInt(Cur))));
 					})
 				]
 			];
@@ -866,9 +873,9 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			MakeUniqueObjectName(Owner->WidgetTree, UNativeWidgetHost::StaticClass(), TEXT("VotVMobileSettings")));
 		TSharedRef<SVerticalBox> UiRows = SNew(SVerticalBox);
 
-		AddSectionTitle(UiRows, TEXT("ДЖОЙСТИК ДВИЖЕНИЯ"), 12.0f);
-		AddOptionRow(UiRows, TEXT("Режим джойстика"),
-			[this, Alive]() { return (*Alive && bJoystickFloating) ? FString(TEXT("Плавающий")) : FString(TEXT("Фиксированный")); },
+		AddSectionTitle(UiRows, VotvMobText(TEXT("ДЖОЙСТИК ДВИЖЕНИЯ"), TEXT("MOVEMENT JOYSTICK")), 12.0f);
+		AddOptionRow(UiRows, VotvMobText(TEXT("Режим джойстика"), TEXT("Joystick Mode")),
+			[this, Alive]() { return (*Alive && bJoystickFloating) ? FString(VotvMobText(TEXT("Плавающий"), TEXT("Floating"))) : FString(VotvMobText(TEXT("Фиксированный"), TEXT("Fixed"))); },
 			[this, Alive]()
 			{
 				if (!*Alive) { return; }
@@ -877,11 +884,11 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				UpdateJoystickVisualSlot();
 				SaveSettings();
 			});
-		AddTouchSlider(UiRows, TEXT("Размер джойстика"), &FMobileTouchInput::MovementScale, 0.6f, 1.8f);
-		AddTouchSlider(UiRows, TEXT("Мёртвая зона джойстика"), &FMobileTouchInput::JoystickDeadZone, 0.05f, 0.35f);
-		AddTouchSlider(UiRows, TEXT("Непрозрачность джойстика"), &FMobileTouchInput::JoystickOpacity, 0.15f, 1.0f);
-		AddOptionRow(UiRows, TEXT("Авто-бег вперёд на джойстике"),
-			[this, Alive]() { return (*Alive && bJoystickAutoSprint) ? FString(TEXT("Вкл")) : FString(TEXT("Выкл")); },
+		AddTouchSlider(UiRows, VotvMobText(TEXT("Размер джойстика"), TEXT("Joystick Size")), &FMobileTouchInput::MovementScale, 0.6f, 1.8f);
+		AddTouchSlider(UiRows, VotvMobText(TEXT("Мёртвая зона джойстика"), TEXT("Joystick Deadzone")), &FMobileTouchInput::JoystickDeadZone, 0.05f, 0.35f);
+		AddTouchSlider(UiRows, VotvMobText(TEXT("Непрозрачность джойстика"), TEXT("Joystick Opacity")), &FMobileTouchInput::JoystickOpacity, 0.15f, 1.0f);
+		AddOptionRow(UiRows, VotvMobText(TEXT("Авто-бег вперёд на джойстике"), TEXT("Joystick Forward Auto-Sprint")),
+			[this, Alive]() { return (*Alive && bJoystickAutoSprint) ? FString(VotvMobText(TEXT("Вкл"), TEXT("On"))) : FString(VotvMobText(TEXT("Выкл"), TEXT("Off"))); },
 			[this, Alive]()
 			{
 				if (!*Alive) { return; }
@@ -890,17 +897,17 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				SaveSettings();
 			});
 
-		AddSectionTitle(UiRows, TEXT("ИНТЕРФЕЙС, КНОПКИ И КАМЕРА"), 14.0f);
-		AddTouchSlider(UiRows, TEXT("Размер интерфейса и HUD"), &FMobileTouchInput::HudScale, 0.75f, 1.50f);
-		AddTouchSlider(UiRows, TEXT("Размер кнопок"), &FMobileTouchInput::ButtonScale, 0.6f, 1.8f);
-		AddTouchSlider(UiRows, TEXT("Непрозрачность кнопок"), &FMobileTouchInput::ButtonOpacity, 0.15f, 1.0f);
-		AddTouchSlider(UiRows, TEXT("Чувствительность камеры"), &FMobileTouchInput::LookSensitivity, 0.25f, 2.5f);
-		AddTouchSlider(UiRows, TEXT("Скорость колёсика при удержании"), &FMobileTouchInput::WheelRate, 2.0f, 12.0f, false);
-		AddOptionRow(UiRows, TEXT("Инверсия камеры Y"),
-			[this, Alive]() { return (*Alive && bInvertLookY) ? FString(TEXT("Вкл")) : FString(TEXT("Выкл")); },
+		AddSectionTitle(UiRows, VotvMobText(TEXT("ИНТЕРФЕЙС, КНОПКИ И КАМЕРА"), TEXT("INTERFACE, BUTTONS & CAMERA")), 14.0f);
+		AddTouchSlider(UiRows, VotvMobText(TEXT("Размер интерфейса и HUD"), TEXT("UI & HUD Scale")), &FMobileTouchInput::HudScale, 0.75f, 1.50f);
+		AddTouchSlider(UiRows, VotvMobText(TEXT("Размер кнопок"), TEXT("Button Size")), &FMobileTouchInput::ButtonScale, 0.6f, 1.8f);
+		AddTouchSlider(UiRows, VotvMobText(TEXT("Непрозрачность кнопок"), TEXT("Button Opacity")), &FMobileTouchInput::ButtonOpacity, 0.15f, 1.0f);
+		AddTouchSlider(UiRows, VotvMobText(TEXT("Чувствительность камеры"), TEXT("Camera Sensitivity")), &FMobileTouchInput::LookSensitivity, 0.25f, 2.5f);
+		AddTouchSlider(UiRows, VotvMobText(TEXT("Скорость колёсика при удержании"), TEXT("Hold Scroll Wheel Speed")), &FMobileTouchInput::WheelRate, 2.0f, 12.0f, false);
+		AddOptionRow(UiRows, VotvMobText(TEXT("Инверсия камеры Y"), TEXT("Invert Camera Y")),
+			[this, Alive]() { return (*Alive && bInvertLookY) ? FString(VotvMobText(TEXT("Вкл"), TEXT("On"))) : FString(VotvMobText(TEXT("Выкл"), TEXT("Off"))); },
 			[this, Alive]() { if (!*Alive) { return; } bInvertLookY = !bInvertLookY; SaveSettings(); });
-		AddOptionRow(UiRows, TEXT("Доп. кнопки (Alt / Q / C / СКМ / Ввод)"),
-			[this, Alive]() { return (*Alive && bShowExtraActions) ? FString(TEXT("Вкл")) : FString(TEXT("Выкл")); },
+		AddOptionRow(UiRows, VotvMobText(TEXT("Доп. кнопки (Alt / Q / C / СКМ / Ввод)"), TEXT("Extra Buttons (Alt / Q / C / MMB / Enter)")),
+			[this, Alive]() { return (*Alive && bShowExtraActions) ? FString(VotvMobText(TEXT("Вкл"), TEXT("On"))) : FString(VotvMobText(TEXT("Выкл"), TEXT("Off"))); },
 			[this, Alive]()
 			{
 				if (!*Alive) { return; }
@@ -911,7 +918,9 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 
 		UiRows->AddSlot().AutoHeight().Padding(FMargin(24, 8, 16, 4))
 		[
-			SNew(STextBlock).Text(FText::FromString(TEXT("В редакторе раскладки можно перетаскивать и кнопки, и сам джойстик. В плавающем режиме джойстик появляется под пальцем в левой половине экрана; при упоре вперёд включается авто-бег.")))
+			SNew(STextBlock).Text(FText::FromString(VotvMobText(
+				TEXT("В редакторе раскладки можно перетаскивать и кнопки, и сам джойстик. В плавающем режиме джойстик появляется под пальцем в левой половине экрана; при упоре вперёд включается авто-бег."),
+				TEXT("In Layout Editor you can drag both buttons and the joystick. In Floating mode the joystick appears under your finger on the left half of the screen; pushing fully forward triggers auto-sprint."))))
 			.Font(HintFont).ColorAndOpacity(HintTextColor).AutoWrapText(true)
 		];
 		UiRows->AddSlot().AutoHeight().Padding(FMargin(24, 6, 16, 10))
@@ -919,7 +928,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 10, 0)
 			[
-				MakeActionButton(TEXT("Переместить кнопки и джойстик"), 250.0f, [this, Alive]()
+				MakeActionButton(VotvMobText(TEXT("Переместить кнопки и джойстик"), TEXT("Move Buttons & Joystick")), 250.0f, [this, Alive]()
 				{
 					if (*Alive && NativeSettingsOwner.IsValid())
 					{
@@ -934,11 +943,11 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 10, 0)
 			[
-				MakeActionButton(TEXT("Сбросить HUD"), 160.0f, [this, Alive]() { if (*Alive) { ResetSettings(); } })
+				MakeActionButton(VotvMobText(TEXT("Сбросить HUD"), TEXT("Reset HUD")), 160.0f, [this, Alive]() { if (*Alive) { ResetSettings(); } })
 			]
 			+ SHorizontalBox::Slot().AutoWidth()
 			[
-				MakeActionButton(TEXT("Сохранить"), 150.0f, [this, Alive]() { if (*Alive) { SaveSettings(); } })
+				MakeActionButton(VotvMobText(TEXT("Сохранить"), TEXT("Save")), 150.0f, [this, Alive]() { if (*Alive) { SaveSettings(); } })
 			]
 		];
 
@@ -947,7 +956,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			.BodyBorderBackgroundColor(FLinearColor::Transparent)
 			.HeaderContent()
 			[
-				SNew(STextBlock).Text(FText::FromString(TEXT("НАСТРОЙКИ ТЕЛЕФОНА — ИНТЕРФЕЙС")))
+				SNew(STextBlock).Text(FText::FromString(VotvMobText(TEXT("НАСТРОЙКИ ТЕЛЕФОНА — ИНТЕРФЕЙС"), TEXT("PHONE SETTINGS — INTERFACE"))))
 				.Font(HeaderFont).ColorAndOpacity(SettingsSectionColor)
 			]
 			.BodyContent()[UiRows]);
@@ -963,24 +972,24 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			MakeUniqueObjectName(Owner->WidgetTree, UNativeWidgetHost::StaticClass(), TEXT("VotVMobileGraphicsSettings")));
 		TSharedRef<SVerticalBox> GfxRows = SNew(SVerticalBox);
 
-		AddSectionTitle(GfxRows, TEXT("ГРАФИКА НА ТЕЛЕФОНЕ"), 10.0f);
+		AddSectionTitle(GfxRows, VotvMobText(TEXT("ГРАФИКА НА ТЕЛЕФОНЕ"), TEXT("PHONE GRAPHICS")), 10.0f);
 		const TFunction<void()> ApplyCustomGraphics = [Alive, Gfx, ApplyAndSyncGraphics]()
 		{
 			if (!*Alive) { return; }
 			Gfx->QualityPreset = 4;
 			ApplyAndSyncGraphics();
 		};
-		AddOptionRow(GfxRows, TEXT("Профиль графики"),
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Профиль графики"), TEXT("Graphics Preset")),
 			[Alive]()
 			{
 				if (!*Alive) { return FString(); }
 				switch (GetMobileGraphicsSettings().QualityPreset)
 				{
-				case 0: return FString(TEXT("Минимум (FPS)"));
-				case 2: return FString(TEXT("Оригинал"));
-				case 3: return FString(TEXT("Из настроек игры"));
-				case 4: return FString(TEXT("Свои"));
-				default: return FString(TEXT("Баланс (рек.)"));
+				case 0: return FString(VotvMobText(TEXT("Минимум (FPS)"), TEXT("Minimum (FPS)")));
+				case 2: return FString(VotvMobText(TEXT("Оригинал"), TEXT("Original")));
+				case 3: return FString(VotvMobText(TEXT("Из настроек игры"), TEXT("From Game Settings")));
+				case 4: return FString(VotvMobText(TEXT("Свои"), TEXT("Custom")));
+				default: return FString(VotvMobText(TEXT("Баланс (рек.)"), TEXT("Balanced (Rec.)")));
 				}
 			},
 			[Alive, Gfx, ApplyAndSyncGraphics]()
@@ -994,7 +1003,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				}
 				ApplyAndSyncGraphics();
 			});
-		AddGraphicsSlider(GfxRows, TEXT("Разрешение 3D"), &FMobileGraphicsSettings::RenderScale, 0.45f, 1.00f, ApplyCustomGraphics,
+		AddGraphicsSlider(GfxRows, VotvMobText(TEXT("Разрешение 3D"), TEXT("3D Resolution")), &FMobileGraphicsSettings::RenderScale, 0.45f, 1.00f, ApplyCustomGraphics,
 			[](float Scale)
 			{
 				const FIntPoint Native = GetMobileNativeViewportSize();
@@ -1002,16 +1011,16 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				const int32 H = FMath::Max(90, FMath::RoundToInt(Native.Y * Scale));
 				return FString::Printf(TEXT("%d%% (%dx%d)"), FMath::RoundToInt(Scale * 100.0f), W, H);
 			});
-		AddOptionRow(GfxRows, TEXT("Тени"),
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Тени"), TEXT("Shadows")),
 			[Alive]()
 			{
 				if (!*Alive) { return FString(); }
 				switch (GetMobileGraphicsSettings().ShadowLevel)
 				{
-				case 0: return FString(TEXT("Откл"));
-				case 2: return FString(TEXT("Средние"));
-				case 3: return FString(TEXT("Высокие"));
-				default: return FString(TEXT("Низкие"));
+				case 0: return FString(VotvMobText(TEXT("Откл"), TEXT("Off")));
+				case 2: return FString(VotvMobText(TEXT("Средние"), TEXT("Medium")));
+				case 3: return FString(VotvMobText(TEXT("Высокие"), TEXT("High")));
+				default: return FString(VotvMobText(TEXT("Низкие"), TEXT("Low")));
 				}
 			},
 			[Alive, Gfx, ApplyCustomGraphics]()
@@ -1021,17 +1030,17 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				Gfx->ShadowLevel = (Gfx->ShadowLevel + 1) % 4;
 				ApplyCustomGraphics();
 			});
-		AddGraphicsSlider(GfxRows, TEXT("Дальность отрисовки"), &FMobileGraphicsSettings::ViewDistanceScale, 0.35f, 1.00f, ApplyCustomGraphics);
-		AddOptionRow(GfxRows, TEXT("Трава и листва"),
+		AddGraphicsSlider(GfxRows, VotvMobText(TEXT("Дальность отрисовки"), TEXT("View Distance")), &FMobileGraphicsSettings::ViewDistanceScale, 0.35f, 1.00f, ApplyCustomGraphics);
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Трава и листва"), TEXT("Grass & Foliage")),
 			[Alive]()
 			{
 				if (!*Alive) { return FString(); }
 				switch (GetMobileGraphicsSettings().FoliageLevel)
 				{
-				case 0: return FString(TEXT("Откл"));
-				case 1: return FString(TEXT("Минимум"));
-				case 3: return FString(TEXT("Полная"));
-				default: return FString(TEXT("Средне"));
+				case 0: return FString(VotvMobText(TEXT("Откл"), TEXT("Off")));
+				case 1: return FString(VotvMobText(TEXT("Минимум"), TEXT("Minimum")));
+				case 3: return FString(VotvMobText(TEXT("Полная"), TEXT("Full")));
+				default: return FString(VotvMobText(TEXT("Средне"), TEXT("Medium")));
 				}
 			},
 			[Alive, Gfx, ApplyCustomGraphics]()
@@ -1041,15 +1050,15 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				Gfx->FoliageLevel = (Gfx->FoliageLevel + 1) % 4;
 				ApplyCustomGraphics();
 			});
-		AddOptionRow(GfxRows, TEXT("Эффекты и свет"),
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Эффекты и свет"), TEXT("Effects & Lighting")),
 			[Alive]()
 			{
 				if (!*Alive) { return FString(); }
 				switch (GetMobileGraphicsSettings().EffectsLevel)
 				{
-				case 0: return FString(TEXT("Минимум"));
-				case 2: return FString(TEXT("Максимум"));
-				default: return FString(TEXT("Баланс"));
+				case 0: return FString(VotvMobText(TEXT("Минимум"), TEXT("Minimum")));
+				case 2: return FString(VotvMobText(TEXT("Максимум"), TEXT("Maximum")));
+				default: return FString(VotvMobText(TEXT("Баланс"), TEXT("Balanced")));
 				}
 			},
 			[Alive, Gfx, ApplyCustomGraphics]()
@@ -1059,15 +1068,15 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				Gfx->EffectsLevel = (Gfx->EffectsLevel + 1) % 3;
 				ApplyCustomGraphics();
 			});
-		AddOptionRow(GfxRows, TEXT("Детализация сцены"),
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Детализация сцены"), TEXT("Scene Detail")),
 			[Alive]()
 			{
 				if (!*Alive) { return FString(); }
 				switch (GetMobileGraphicsSettings().DetailLevel)
 				{
-				case 0: return FString(TEXT("Эконом"));
-				case 2: return FString(TEXT("Высокая"));
-				default: return FString(TEXT("Средняя"));
+				case 0: return FString(VotvMobText(TEXT("Эконом"), TEXT("Low")));
+				case 2: return FString(VotvMobText(TEXT("Высокая"), TEXT("High")));
+				default: return FString(VotvMobText(TEXT("Средняя"), TEXT("Medium")));
 				}
 			},
 			[Alive, Gfx, ApplyCustomGraphics]()
@@ -1077,7 +1086,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				Gfx->DetailLevel = (Gfx->DetailLevel + 1) % 3;
 				ApplyCustomGraphics();
 			});
-		AddOptionRow(GfxRows, TEXT("Сглаживание"),
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Сглаживание"), TEXT("Anti-Aliasing")),
 			[Alive]()
 			{
 				if (!*Alive) { return FString(); }
@@ -1088,7 +1097,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 					{
 					case 1: return FString(TEXT("FXAA"));
 					case 4: return FString(TEXT("TAA"));
-					default: return FString(TEXT("Выкл (быстрее)"));
+					default: return FString(VotvMobText(TEXT("Выкл (быстрее)"), TEXT("Off (Faster)")));
 					}
 				}
 				const int32 Cur = (Live.AAMode == 4) ? 1 : FMath::Clamp(Live.AAMode, 0, 3);
@@ -1097,7 +1106,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				case 1: return FString(TEXT("FXAA"));
 				case 2: return FString(TEXT("2x MSAA"));
 				case 3: return FString(TEXT("4x MSAA"));
-				default: return FString(TEXT("Выкл (быстрее)"));
+				default: return FString(VotvMobText(TEXT("Выкл (быстрее)"), TEXT("Off (Faster)")));
 				}
 			},
 			[Alive, Gfx, ApplyAndSyncGraphics]()
@@ -1118,14 +1127,16 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				}
 				ApplyAndSyncGraphics();
 			});
-		AddOptionRow(GfxRows, TEXT("Ограничение частоты"),
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Ограничение частоты"), TEXT("Frame Rate Limit")),
 			[Alive]()
 			{
 				if (!*Alive) { return FString(); }
 				const int32 Requested = GetMobileGraphicsSettings().TargetFPS;
 				const int32 Pace = GetMobileGraphicsFramePace();
 				return Pace > 0 && Pace < Requested
-					? FString::Printf(TEXT("%d FPS (экран %d)"), Requested, Pace)
+					? (IsVotvRussianLanguage()
+						? FString::Printf(TEXT("%d FPS (экран %d)"), Requested, Pace)
+						: FString::Printf(TEXT("%d FPS (Screen %d)"), Requested, Pace))
 					: FString::Printf(TEXT("%d FPS"), Requested);
 			},
 			[Alive, Gfx, ApplyAndSyncGraphics]()
@@ -1140,13 +1151,13 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				else { Gfx->TargetFPS = 24; }
 				ApplyAndSyncGraphics();
 			});
-		AddOptionRow(GfxRows, TEXT("Автоэкспозиция (свет как на ПК)"),
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Автоэкспозиция (свет как на ПК)"), TEXT("Auto Exposure (PC-Like Lighting)")),
 			[Alive]()
 			{
 				if (!*Alive) { return FString(); }
 				return GetMobileGraphicsSettings().bAutoExposure
-					? FString(TEXT("Вкл (как на ПК)"))
-					: FString(TEXT("Выкл (быстрее)"));
+					? FString(VotvMobText(TEXT("Вкл (как на ПК)"), TEXT("On (PC-Like)")))
+					: FString(VotvMobText(TEXT("Выкл (быстрее)"), TEXT("Off (Faster)")));
 			},
 			[Alive, Gfx, ApplyAndSyncGraphics]()
 			{
@@ -1155,11 +1166,13 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				Gfx->bAutoExposure = !Gfx->bAutoExposure;
 				ApplyAndSyncGraphics();
 			});
-		AddGraphicsSlider(GfxRows, TEXT("Разрешение порталов"), &FMobileGraphicsSettings::PortalScale, 0.25f, 0.75f, ApplyAndSyncGraphics);
-		AddGraphicsSlider(GfxRows, TEXT("Яркость (гамма)"), &FMobileGraphicsSettings::Brightness, 0.50f, 2.00f, ApplyAndSyncGraphics);
+		AddGraphicsSlider(GfxRows, VotvMobText(TEXT("Разрешение порталов"), TEXT("Portal Resolution")), &FMobileGraphicsSettings::PortalScale, 0.25f, 0.75f, ApplyAndSyncGraphics);
+		AddGraphicsSlider(GfxRows, VotvMobText(TEXT("Яркость (гамма)"), TEXT("Brightness (Gamma)")), &FMobileGraphicsSettings::Brightness, 0.50f, 2.00f, ApplyAndSyncGraphics);
 		GfxRows->AddSlot().AutoHeight().Padding(FMargin(24, 8, 16, 4))
 		[
-			SNew(STextBlock).Text(FText::FromString(TEXT("Изменения здесь применяются сразу, а «Разрешение 3D» показывает реальный рендер в пикселях. Стандартные настройки игры ниже (включая выбор разрешения) тоже работают при нажатии «Применить».")))
+			SNew(STextBlock).Text(FText::FromString(VotvMobText(
+				TEXT("Изменения здесь применяются сразу, а «Разрешение 3D» показывает реальный рендер в пикселях. Стандартные настройки игры ниже (включая выбор разрешения) тоже работают при нажатии «Применить»."),
+				TEXT("Changes here apply immediately, and \"3D Resolution\" shows the real pixel render size. Standard game settings below (including resolution presets) also apply when pressing Apply."))))
 			.Font(HintFont).ColorAndOpacity(HintTextColor).AutoWrapText(true)
 		];
 		GfxRows->AddSlot().AutoHeight().Padding(FMargin(24, 6, 16, 12))
@@ -1168,7 +1181,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			+ SHorizontalBox::Slot().FillWidth(1.0f)
 			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 10, 0)
 			[
-				MakeActionButton(TEXT("Сброс (Баланс)"), 170.0f, [Alive, Gfx, ApplyAndSyncGraphics]()
+				MakeActionButton(VotvMobText(TEXT("Сброс (Баланс)"), TEXT("Reset (Balanced)")), 170.0f, [Alive, Gfx, ApplyAndSyncGraphics]()
 				{
 					if (!*Alive) { return; }
 					ApplyQualityPresetToSettings(1, *Gfx);
@@ -1183,7 +1196,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			]
 			+ SHorizontalBox::Slot().AutoWidth()
 			[
-				MakeActionButton(TEXT("Применить сейчас"), 190.0f, ApplyAndSyncGraphics)
+				MakeActionButton(VotvMobText(TEXT("Применить сейчас"), TEXT("Apply Now")), 190.0f, ApplyAndSyncGraphics)
 			]
 		];
 
@@ -1192,7 +1205,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			.BodyBorderBackgroundColor(FLinearColor::Transparent)
 			.HeaderContent()
 			[
-				SNew(STextBlock).Text(FText::FromString(TEXT("НАСТРОЙКИ ТЕЛЕФОНА — ГРАФИКА")))
+				SNew(STextBlock).Text(FText::FromString(VotvMobText(TEXT("НАСТРОЙКИ ТЕЛЕФОНА — ГРАФИКА"), TEXT("PHONE SETTINGS — GRAPHICS"))))
 				.Font(HeaderFont).ColorAndOpacity(SettingsSectionColor)
 			]
 			.BodyContent()[GfxRows]);
@@ -1202,6 +1215,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 		}
 	}
 
+	bSettingsPanelRussian = bCurrentRussian;
 	NativeSettingsOwner = Owner;
 	UE_LOG(LogTemp, Display, TEXT("MOBILE_NATIVE_SETTINGS_ATTACHED: ui=%d gfx=%d owner=%s"),
 		NativeSettingsHost.IsValid() ? 1 : 0, NativeGraphicsHost.IsValid() ? 1 : 0, *Owner->GetPathName());

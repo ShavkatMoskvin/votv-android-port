@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "MobileLocalization.h"
 #include "MobilePerformanceProbe.h"
 #include "MobileRenderCandidates.h"
 #include "VotV_Mobile.h"
@@ -190,7 +191,9 @@ public:
 			if (DisplayText.IsValid())
 			{
 				const FString Entered = ReadInPassword(FocusedLock);
-				DisplayText->SetText(FText::FromString(Entered.IsEmpty() ? TEXT("КОД: _ _ _ _") : FString::Printf(TEXT("КОД: %s"), *Entered)));
+				DisplayText->SetText(FText::FromString(Entered.IsEmpty()
+					? FString(VotvMobText(TEXT("КОД: _ _ _ _"), TEXT("PIN: _ _ _ _")))
+					: FString::Printf(TEXT("%s %s"), VotvMobText(TEXT("КОД:"), TEXT("PIN:")), *Entered)));
 			}
 		}
 	}
@@ -407,7 +410,7 @@ private:
 			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(FMargin(2, 0, 6, 0))
 			[
 				SAssignNew(DisplayText, STextBlock)
-				.Text(FText::FromString(TEXT("КОД: _ _ _ _")))
+				.Text_Lambda([]() { return FText::FromString(VotvMobText(TEXT("КОД: _ _ _ _"), TEXT("PIN: _ _ _ _"))); })
 				.Font(HeaderFont)
 				.ColorAndOpacity(FLinearColor(0.96f, 0.90f, 0.72f, 1.0f))
 			]
@@ -459,7 +462,12 @@ private:
 							.HAlign(HAlign_Center).VAlign(VAlign_Center)
 							[
 								SNew(STextBlock)
-								.Text(FText::FromString(Btn.Label))
+								.Text_Lambda([BtnKey = Btn.Key, BtnLabel = Btn.Label]()
+								{
+									if (BtnKey == EKeys::Subtract) { return FText::FromString(VotvMobText(TEXT("СБР"), TEXT("CLR"))); }
+									if (BtnKey == EKeys::Add) { return FText::FromString(VotvMobText(TEXT("ОК"), TEXT("OK"))); }
+									return FText::FromString(BtnLabel);
+								})
 								.Font(UseFont)
 								.ColorAndOpacity(Btn.bAccent
 									? FLinearColor(0.55f, 1.0f, 0.65f, 1.0f)

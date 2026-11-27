@@ -35,6 +35,8 @@
 #include "Components/VerticalBoxSlot.h"
 #include "Components/WidgetSwitcher.h"
 #include "Containers/StringConv.h"
+#include "Internationalization/Culture.h"
+#include "Internationalization/Internationalization.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
@@ -114,6 +116,16 @@ FText U8Text(const char* s) {
 
 FText StdText(const std::string& s) {
     return FText::FromString(FromUtf8(s));
+}
+
+bool IsCoopRussian() {
+    if (!FInternationalization::IsAvailable()) return true;
+    const FCulturePtr Lang = FInternationalization::Get().GetCurrentLanguage();
+    return !Lang.IsValid() || Lang->GetName().StartsWith(TEXT("ru"));
+}
+
+const char* CoopU8(const char* RuUtf8, const char* EnUtf8) {
+    return IsCoopRussian() ? RuUtf8 : EnUtf8;
 }
 
 FLinearColor VotvSrgb(uint8 r, uint8 g, uint8 b, uint8 a = 255) {
@@ -284,8 +296,10 @@ struct State {
     bool builtWithVotvFont = false;
     TWeakObjectPtr<UUserWidget> hookedMainMenu;
     TWeakObjectPtr<UButton> mainMpBtn;
+    bool lastMainMpBtnRussian = true;
     TWeakObjectPtr<UUserWidget> hookedPauseMenu;
     TWeakObjectPtr<UButton> pauseMpBtn;
+    bool lastPauseMpBtnRussian = true;
     TWeakObjectPtr<UUserWidget> hookedVerMenu;
     TWeakObjectPtr<UTextBlock> mainVerTxt;
     std::string lastVerLine;
@@ -416,18 +430,19 @@ int ConnectedPeersSafe() {
 
 FString BadgeLabel() {
     if (coop::join_progress::Active()) {
-        return FromUtf8Z(u8"COOP: ПОДКЛЮЧЕНИЕ...");
+        return FromUtf8Z(CoopU8(u8"COOP: ПОДКЛЮЧЕНИЕ...", "COOP: CONNECTING..."));
     }
     const int unread = ui::coop_touch_hud::UnreadCount();
     const std::string suffix = (unread > 0) ? (" [+" + std::to_string(unread) + "]") : std::string();
     if (IsRunningSafe()) {
         const int peers = ConnectedPeersSafe();
+        const std::string menuTag = CoopU8(u8" [МЕНЮ]", " [MENU]");
         const std::string label = (IsHostSafe()
-            ? ("HOST: " + std::to_string(peers + 1) + u8" [МЕНЮ]")
-            : ("COOP: " + std::to_string(peers + 1) + u8" [МЕНЮ]")) + suffix;
+            ? ("HOST: " + std::to_string(peers + 1) + menuTag)
+            : ("COOP: " + std::to_string(peers + 1) + menuTag)) + suffix;
         return FromUtf8(label);
     }
-    return FromUtf8(std::string(u8"МУЛЬТИПЛЕЕР") + suffix);
+    return FromUtf8(std::string(CoopU8(u8"МУЛЬТИПЛЕЕР", "MULTIPLAYER")) + suffix);
 }
 
 TSharedRef<SWidget> MakeVotvBtn(const char* label, const FSlateBrush* borderBrush,
@@ -1544,9 +1559,6 @@ TSharedRef<SWidget> BuildMainPanel() {
             ];
     };
 
-    const std::string verTitle = coop::session_manager::DisplayVersion() +
-                                 u8" — Мультиплеер";
-
     return FramedBox(
         &B->BorderGrey, &B->PanelBg, FMargin(12.f),
         SNew(SVerticalBox)
@@ -1559,7 +1571,10 @@ TSharedRef<SWidget> BuildMainPanel() {
                 + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
                 [
                     SNew(STextBlock)
-                    .Text(StdText(verTitle))
+                    .Text_Lambda([]() {
+                        return StdText(coop::session_manager::DisplayVersion() +
+                                       CoopU8(u8" — Мультиплеер", " — Multiplayer"));
+                    })
                     .Font(VotvFont(21, true))
                     .ColorAndOpacity(kColWhite)
                 ]
@@ -2195,16 +2210,23 @@ void AttachMenuWidget(UUserWidget* Menu) {
         g_ui.votvFontObject = TxtVer->Font.FontObject;
     }
 
+    const bool bIsRu = IsCoopRussian();
     if (!bIsPause) {
         if (g_ui.hookedMainMenu.Get() != Menu || !g_ui.mainMpBtn.IsValid() || !g_ui.mainMpBtn->GetParent()) {
             if (UButton* BtnStart = Cast<UButton>(ReadObjectProp(Menu, TEXT("button_start")))) {
                 if (UButton* Created = InjectMultiplayerButtonAbove(
-                        Menu, BtnStart, u8"Мультиплеер", g_ui.mainMenuHook.Get())) {
+                        Menu, BtnStart, CoopU8(u8"Мультиплеер", "Multiplayer"), g_ui.mainMenuHook.Get())) {
                     g_ui.hookedMainMenu = Menu;
                     g_ui.mainMpBtn = Created;
-                    UE_LOGI("coop_touch_ui: injected 'Мультиплеер' UButton into MainMenu=%p", Menu);
+                    g_ui.lastMainMpBtnRussian = bIsRu;
+                    UE_LOGI("coop_touch_ui: injected 'Multiplayer' UButton into MainMenu=%p", Menu);
                 }
             }
+        } else if (g_ui.lastMainMpBtnRussian != bIsRu) {
+            if (UTextBlock* MpTxt = FindFirstTextBlock(g_ui.mainMpBtn.Get())) {
+                MpTxt->SetText(U8Text(CoopU8(u8"Мультиплеер", "Multiplayer")));
+            }
+            g_ui.lastMainMpBtnRussian = bIsRu;
         }
 
         if (TxtVer && (g_ui.hookedVerMenu.Get() != Menu || !g_ui.mainVerTxt.IsValid() || !g_ui.mainVerTxt->GetParent())) {
@@ -2270,12 +2292,18 @@ void AttachMenuWidget(UUserWidget* Menu) {
             }
             if (AnchorBtn) {
                 if (UButton* Created = InjectMultiplayerButtonAbove(
-                        Menu, AnchorBtn, u8"Мультиплеер", g_ui.pauseMenuHook.Get())) {
+                        Menu, AnchorBtn, CoopU8(u8"Мультиплеер", "Multiplayer"), g_ui.pauseMenuHook.Get())) {
                     g_ui.hookedPauseMenu = Menu;
                     g_ui.pauseMpBtn = Created;
-                    UE_LOGI("coop_touch_ui: injected 'Мультиплеер' UButton into PauseMenu=%p", Menu);
+                    g_ui.lastPauseMpBtnRussian = bIsRu;
+                    UE_LOGI("coop_touch_ui: injected 'Multiplayer' UButton into PauseMenu=%p", Menu);
                 }
             }
+        } else if (g_ui.lastPauseMpBtnRussian != bIsRu) {
+            if (UTextBlock* MpTxt = FindFirstTextBlock(g_ui.pauseMpBtn.Get())) {
+                MpTxt->SetText(U8Text(CoopU8(u8"Мультиплеер", "Multiplayer")));
+            }
+            g_ui.lastPauseMpBtnRussian = bIsRu;
         }
     }
 }

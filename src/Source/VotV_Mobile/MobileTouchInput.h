@@ -145,7 +145,9 @@ private:
 	struct FActionButton
 	{
 		FString Label;
+		FString EnLabel;
 		FString KeyLabel;
+		FString EnKeyLabel;
 		FString LayoutName;
 		FKey Key;
 		FVector2D Anchor;
@@ -189,6 +191,7 @@ private:
 	FLinearColor SettingsThumbColor = FLinearColor::White;
 	ESlateVisibility OriginalSettingsVisibility = ESlateVisibility::Visible;
 	bool bSettingsLoaded = false;
+	bool bSettingsPanelRussian = true;
 	bool bEditingLayout = false;
 	float HudScale = 1.0f;
 	float OriginalApplicationScale = -1.0f;
