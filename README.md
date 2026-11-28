@@ -1,76 +1,71 @@
-<p align="center">
-  <img src="assets/cover_banner.png" alt="Voices of the Void — Unofficial Android ARM64 Port & Russian Localization" width="100%" />
-</p>
+# VotV Android Port + Full RU Localization
 
-# Voices of the Void — Android ARM64 (Vulkan SM5) & Full Russian Localization
+Unofficial **Voices of the Void** Android ARM64 port using **UE 4.27 / Desktop Vulkan SM5**, with Russian `Game.locres` localization for Android and PC. **Beta; requires your own original PC assets.** Original game: **mrdrnose / EternityDev**.
 
-Неофициальный порт **Voices of the Void** (`a09n` / `0.9.0`) для **Android ARM64 (Desktop Vulkan SM5)** и полный пакет русской локализации `Game.locres` (**19 263** ключа) для **Android** и **ПК**.
+**[Download v0.1.1-beta](https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta)** · **[Original game](https://mrdrnose.itch.io/votv)** · **[Disclaimer](DISCLAIMER.md)** · **[Release notes](RELEASE_NOTES.md)**
 
-> **Приватный бета-репозиторий (`v0.1.0-beta`) · Bring Your Own Assets (BYOA)**  
-> Оригинальный игровой архив `VotV-WindowsNoEditor.pak` (~8,17 ГБ) **не распространяется** в репозитории и релизах. Скачайте официальную ПК-версию самостоятельно с [mrdrnose.itch.io/votv](https://mrdrnose.itch.io/votv).
+> **BYOA — Bring Your Own Assets.** Оригинальный `VotV-WindowsNoEditor.pak` (~8,17 ГБ) здесь не распространяется. Получите ПК-версию у автора на [itch.io](https://mrdrnose.itch.io/votv). Это неофициальный проект; одобрение mrdrnose / EternityDev не заявляется. Патчи и перевод не дают права на чужой контент.
 
----
+## Что входит
 
-## Что нового в актуальной сборке `v0.1.0-beta`
+- Android ARM64 APK, сенсорный джойстик, экранные кнопки, редактор раскладки и отдельные оверлеи для терминала, пинпада и телескопа.
+- Desktop Vulkan SM5: Adreno SPIR-V `SampleMask` sanitizer, пакет воды `SM5_8`, исправления ландшафта/иконок и защита глубины Blueprint VM `VmDepthGuard`.
+- Встроенный установщик через системный Android Document Picker (SAF): импорт собственного PAK и ZIP с патчами без ПК и ручного доступа к `Android/data`.
+- Android Game Mode metadata, `FLAG_KEEP_SCREEN_ON`, разрешение **720p / 1080p / 1440p / Native Max**, настройки выреза и соотношения сторон.
+- Русский `Game.locres`: **19 263 ключа**, один `VotV-RussianFull_99_P.pak` для Android и ПК. Полнота относится к таблице локализации; это не заявление о переводе всех текстур, озвучки и любого текста вне неё.
 
-- **Установка полностью с телефона (без ПК и без ADB):** внутри APK добавлен нативный экран первоначальной настройки `VotVPhoneSetupActivity` и встроен стартовый `assets/UE4CommandLine.txt` для Vulkan SM5. Пользователь может выбрать `VotV-WindowsNoEditor.pak` и патчи (включая единый архив `VotV-Mobile-Patches.zip` или папку `Download/`) напрямую через системный файловый пикер Android — приложение само копирует их в защищённую директорию `/Android/data/com.votv.probe/...`.
-- **Динамическое переключение языка (RU ↔ EN и все 26 культур оригинала):** `VotV-RussianFull_99_P.pak` переопределяет только `ru/Game.locres`, сохраняя остальные языки оригинала. Кастомные настройки телефона (`MobileTouchSettings`), кнопки HUD, редактор раскладки, оверлеи (телескоп, пинпад, терминал) и кнопки/бейдж мультиплеера `VotV_Coop` автоматически подстраиваются под текущий язык игры (`FInternationalization::GetCurrentLanguage()`).
-- **Вода в обучении (`SM5_8`) и защита от рекурсивного краша VM:** в комплект включены `VotV-RenderStart_SM5_8_P.pak` (восстановление `MP_OPACITY`/`MP_OPACITY_MASK` на воде и дочерних MIC) и `VmDepthGuard` в `script_gate.cpp` (прерывание бесконечной Blueprint-рекурсии на глубине `>= 144`).
+## Проверено и что ещё открыто
 
----
+По предоставленному владельцем результату живых тестов на **OnePlus Pad OPD2403, Android 15, экран 3000×2120** проверены Game Mode overlay, удержание экрана, переключение разрешения и полноэкранный геймплей. В этих запусках наблюдалось **60–74 FPS**; это отдельные наблюдения, а не длительный бенчмарк на каждом разрешении и не обещание скорости на других устройствах.
 
-## Краткая история разработки (весь контекст порта)
+APK **v0.1.1-beta**: **67 367 420 байт**. SHA-256:
 
-Подробная инженерная хронология по всем этапам доступна в отдельном документе **[docs/PROGRESS.md](docs/PROGRESS.md)**:
+```text
+f377c39838dd9de487c432e2452a5fe44a940f24813e722fba4ee0670e2ad60f
+```
 
-1. **Этап 1 — Реверс-инжиниринг ПК `a09n` и нативные контракты UE 4.27:** разбор `42 941` записей оригинального PAK, восстановление функций `/Script/VotV.bpCodeLib` (`returnMeshTemplateData`, `weightedRandomV2`) и `RHIManager::EGraphicsRHI` из PE-бинарника, интеграция модулей `VotV`, `VotV_Mobile`, `MSC_Record`, `NativeFunctionLibrary`, `RyRuntime`, `HLSLMaterialRuntime`.
-2. **Этап 2 — Адаптация cooked-ресурсов через `RenderHost`:** пересборка текстур и материалов под Android, подстановка **378** встроенных текстур (включая карты освещения `tutorial3_BuiltData`) в `/Game/__AndroidPayloads/...` с корректной блокировкой `BulkData`, включение плагина `Water` для устранения стартового вылета `WorldGridMaterial`, перенос `LowEntry` Delay-цепочек и сборка Runtime-шрифтов с кириллицей (`DroidSansFallback`, `FSEX300`).
-3. **Этап 3 — Переход на Desktop Vulkan SM5 (`SM5_2` → `SM5_7`) и Adreno SPIR-V фикс:** отказ от NoDBuf ES3.1 Forward ради поддержки `SceneTexture:WorldNormal` и оригинальных DBuffer-декалей; закрытие global shader / Engine material / `ArmV7=False` блокеров; перенос раннего фиксированного пула текстур (`320 MB`) до `RHIInit`; поточный кэш `ConstantQNRT` (`MobileSignalCache`); санитайзер `MobileVulkanSpirvFix.h` против конфликта `Input + Output SampleMask` на Qualcomm Adreno.
-4. **Этап 4 — Управление, настройки графики и защита производительности:** настраиваемый плавающий/фиксированный джойстик с авто-бегом, редактор раскладки HUD, коррекция координат наведения (`MobileHoverFix`), живые настройки графики и разрешения 3D внутри меню `ui_settings_C`, адаптивное троттлинг-бюджетирование (`MobileWorldBudget`), атомарная запись сохранений (`MobileSaveCommit`), байткод-патчи CPU (`VotV-ScriptCPU_1_P.pak`) и исправление `AssetFolder` / иконок инвентаря.
-5. **Этап 5 — `VotV_Coop`, `SM5_8`, полная локализация и автономный APK:** интеграция мультиплеерного модуля с `VmDepthGuard`, фикс воды и скайбокса `SM5_8` (+ ландшафт `Fix_10`–`Fix_12`), полная русификация `19 263` ключей и встроенный установщик `VotVPhoneSetupActivity`.
+В этот APK скомпилированы скрытие встроенных `ui_menu borders` и снятие aspect-ограничения через `FMobileAspectViewExtension::SetupViewPoint` (по результату сборки владельца `BUILD_EXIT=0`). **Именно финальный APK ещё ждёт живой проверки этих исправлений на устройстве.** Новая сборка и новый прогон на устройстве при подготовке публикации не выполнялись.
 
----
+Известный открытый сбой: на **RMX5011** ранее наблюдался `SIGSEGV` в Adreno `vkCmdPipelineBarrier` после возврата из фона. `DelayAcquireBackBuffer=1` — кандидат для повторной проверки, исправление не подтверждено. Длительная стабильность, мультиплеер и работа на всех GPU не подтверждены.
 
-## Живые кадры с устройства (предыдущие запуски на телефоне)
+## Кадры с устройства
 
-| Окружение и трава | Главное меню (RU) | Настройки игры | Инвентарь и иконки |
-| :---: | :---: | :---: | :---: |
-| ![Трава и окружение](assets/screenshots/phone_v6_3_grass_final.png) | ![Главное меню](assets/screenshots/v66_after_menu_btn.png) | ![Настройки](assets/screenshots/v66_menu_ready.png) | ![Инвентарь](assets/screenshots/phone_v6_5_inv1.png) |
+Это кадры предыдущих запусков, не доказательство проверки финального APK `f377c398…`.
 
----
+![Полноэкранный геймплей на планшете, предыдущий запуск](assets/screenshots/tablet_fullscreen_gameplay.png)
+
+| Меню на русском | Инвентарь и сенсорные кнопки |
+| --- | --- |
+| ![Меню, предыдущий запуск](assets/screenshots/v66_after_menu_btn.png) | ![Инвентарь, предыдущий запуск](assets/screenshots/phone_v6_5_inv1.png) |
 
 ## Установка на Android
 
-Требования: **Android 8.0+ (API 26+)**, **ARM64 (`arm64-v8a`)**, GPU с поддержкой **Vulkan SM5**, ~**18 ГБ свободного места** при первом копировании базового архива (~8,17 ГБ).
+Нужно **Android 8.0+ (API 26), ARM64 userspace и совместимый GPU/драйвер с Vulkan SM5**. Наличие обычного Vulkan само по себе не гарантирует совместимость. При первоначальном копировании ориентируйтесь на **~18 ГБ временно свободного места**, плюс место для скачанного архива оригинала и его распаковки. Целевая база этого комплекта — `a09n`; совместимость с произвольной более новой ПК-версией не гарантируется.
 
-### Вариант А — только с телефона (без ПК и без ADB)
+1. Получите официальную ПК-версию с [itch.io](https://mrdrnose.itch.io/votv), распакуйте её на телефоне и найдите `VotV-WindowsNoEditor.pak`.
+2. В [релизе v0.1.1-beta](https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta) скачайте `VotV-Android-Shipping-arm64.apk` и `VotV-Mobile-Patches.zip` (**1 355 328 746 байт**, около 1,26 ГиБ). ZIP с патчами распаковывать не нужно. Проверьте хеши по [SHA256SUMS.txt](SHA256SUMS.txt).
+3. Установите APK, откройте **VotV Probe** и в мастере выберите собственный оригинальный PAK и ZIP с патчами через системный выбор файлов. Дождитесь `[OK]` и нажмите «Запустить игру».
 
-1. На телефоне скачайте официальную ПК-версию с [mrdrnose.itch.io/votv](https://mrdrnose.itch.io/votv) и распакуйте её в `Download` (например, через ZArchiver), чтобы получить `VotV-WindowsNoEditor.pak`.
-2. Установите `VotV-Android-Shipping-arm64.apk` и скачайте **`VotV-Mobile-Patches.zip`** (либо все 8 `.pak` файлов по отдельности) в `Download`.
-3. Запустите **VotV Probe** на телефоне. При первом старте откроется встроенный экран **`VotVPhoneSetupActivity`** (`DownloadShim` запускает его автоматически, если файлов ещё нет):
-   - выберите `VotV-Mobile-Patches.zip` (или отдельные `.pak`) и оригинальный `VotV-WindowsNoEditor.pak` кнопкой **1** (или укажите распакованную папку кнопкой **2**);
-   - либо используйте кнопку **3** для докачки патчей по HTTPS (при открытом доступе к релизу);
-   - дождитесь зеленого статуса `[OK]` и нажмите **Запустить игру** (`UE4CommandLine.txt` разворачивается из APK автоматически).
+Альтернатива с ПК: скачайте APK, все восемь `.pak`, `UE4CommandLine.txt`, `SHA256SUMS.txt`, `install_android.cmd` и `install_android.ps1` в одну папку. Подключите устройство с разрешённой USB-отладкой и запустите `install_android.cmd`, указав путь к собственному оригиналу. Скрипт проверяет контрольные суммы и свободное место.
 
-### Вариант Б — с ПК через ADB
+Если предыдущий комплект патчей уже установлен и совпадает по SHA-256, для этого обновления достаточно заменить APK. Встроенная кнопка загрузки патчей пока обращается к `v0.1.0-beta`; восемь PAK в обоих релизах одинаковые. Актуальный APK скачивайте по прямой ссылке на **v0.1.1-beta**.
 
-1. Скачайте релиз целиком (`VotV-Android-Shipping-arm64.apk`, 8 `.pak` файлов, `UE4CommandLine.txt`, `SHA256SUMS.txt`, `install_android.cmd`, `install_android.ps1`) в одну папку.
-2. Подключите телефон по USB с включённой отладкой и запустите `install_android.cmd`, указав путь к распакованной ПК-игре (или `VotV-WindowsNoEditor.pak`).
-3. Скрипт проверит SHA-256, свободное место и перенесёт файлы на устройство.
+## Русификатор для ПК
 
----
+1. Закройте игру и сохраните собственную резервную копию сохранений.
+2. Скачайте `VotV-RussianFull_99_P.pak` из релиза и положите его в `VotV\Content\Paks\`, либо используйте `install_pc_ru.ps1` из того же релиза.
+3. В игре выберите «Русский». Для удаления перевода уберите только добавленный PAK.
 
-## Полный русский перевод на ПК (`VotV-RussianFull_99_P.pak`)
+Установщик не редактирует `Saved\SaveGames`. Одновременно используемые сторонние переводы могут конфликтовать; версия оригинала должна соответствовать базе пакета.
 
-1. Закройте игру.
-2. Запустите `install_pc_ru.ps1` и укажите папку ПК-игры (либо вручную скопируйте `VotV-RussianFull_99_P.pak` в `VotV\Content\Paks\`).
-3. Запустите игру и выберите **Русский** в настройках языка. Ваши сохранения в `Saved\SaveGames` не затрагиваются.
+## Исходники и сборка
 
----
+`src/Source`, `src/Config` и `src/VotV.uproject` — очищенная копия рабочего проекта. Пути SDK/NDK/JDK и staging удалены из INI. Бинарные зависимости `Source/ThirdParty` исключены; оставлены `CoopDeps.Build.cs` и [пояснение](src/Source/ThirdParty/README.md).
 
-## Состав релиза и статус проверок
+Это **не самодостаточная сборка из чистого clone**: UE 4.27, соответствующие Android toolchain, недостающие зависимости, плагины и контент нужно получить отдельно на их исходных условиях. Успешная новая UBT-сборка именно опубликованной очищенной копии не заявляется. Инженерная история: [docs/PROGRESS.md](docs/PROGRESS.md), краткое состояние: [docs/STATUS.md](docs/STATUS.md).
 
-- Полный список файлов и актуальные контрольные суммы: **[SHA256SUMS.txt](SHA256SUMS.txt)**.
-- Подробные заметки о релизе: **[RELEASE_NOTES.md](RELEASE_NOTES.md)** и правовое уведомление **[DISCLAIMER.md](DISCLAIMER.md)**.
-- **Что проверено после последнего редактирования:** пересборка `VotV-Android-Shipping-arm64.apk` (`ANDROID_TOUCH_BUILD_EXIT=0`), наличие `assets/UE4CommandLine.txt` и классов `DownloadShim -> VotVPhoneSetupActivity` в `classes2.dex` (`dexdump`), наличие RU/EN-строк в скомпилированном `lib/arm64-v8a/libUE4.so`, валидация `VotV-RussianFull_99_P.pak` (`19 263` ключа, `UnrealPak -Test`) и чистота Git-репозитория.
-- **Что требует проверки на физическом устройстве:** установка и живой запуск обновлённого APK с экраном `VotVPhoneSetupActivity` и проверкой живого переключения языка на телефоне (физическое устройство в момент финальной пересборки было отключено по USB).
+## Обратная связь и поддержка
+
+Баги: [GitHub Issues](https://github.com/ShavkatMoskvin/votv-android-port/issues). Укажите модель, Android, GPU/драйвер, версию оригинала, хеш APK, карту, разрешение, действия и лог без личных данных. Не прикладывайте оригинальный PAK, сохранения, пароли или ключи.
+
+Проверенных активных ссылок Boosty / Ko-fi и публичного Telegram-канала пока нет. После активации ссылки появятся здесь. Поддержка проекта будет **добровольными донатами на труд по портированию, оптимизации и локализации**. Игра, APK и контент mrdrnose не продаются; доступ к релизу не зависит от доната.

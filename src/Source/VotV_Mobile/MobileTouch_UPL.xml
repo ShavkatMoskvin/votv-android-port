@@ -9,6 +9,10 @@
             <if condition="IsExternalDirectoryFlag">
                 <true><addAttribute tag="$" name="android:value" value="true"/></true>
             </if>
+            <setBoolIsEqual result="IsMaxAspectFlag" arg1="$S(MobileMetadataName)" arg2="android.max_aspect"/>
+            <if condition="IsMaxAspectFlag">
+                <true><addAttribute tag="$" name="android:value" value="3.00"/></true>
+            </if>
             <!-- Vulkan/OpenGL ES dual-path notes (UE 4.27):
                  1) GameActivity.java reads com.epicgames.ue4.GameActivity.bSupportsVulkan only for SRC_VulkanAvailable
                     telemetry/profile variables; native Vulkan probing reads android.hardware.vulkan.version regardless.
@@ -19,6 +23,8 @@
                     incorrectly reports SRC_VulkanAvailable=false while Forward fallback (-opengl) already suppresses
                     Vulkan via the command line without conflicting with AndroidManifest metadata. -->
         </loopElements>
+        <addAttribute tag="application" name="android:appCategory" value="game"/>
+        <addAttribute tag="application" name="android:isGame" value="true"/>
         <addPermission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
         <addElements tag="application">
             <activity android:name="com.votv.probe.VotVPhoneSetupActivity"
@@ -46,6 +52,71 @@ android {
     <gameActivityClassAdditions>
         <insert>
 public native void nativeVotvForceExternalFilePathBase();
+public native void nativeVotvOnCutoutLayoutChanged(int width, int height);
+private boolean votvExpandCutout = true;
+
+private void votvApplyCutoutWindowModeImmediate(boolean bExpand)
+{
+    UseDisplayCutout = bExpand;
+    if (android.os.Build.VERSION.SDK_INT &gt;= 28)
+    {
+        android.view.WindowManager.LayoutParams params = getWindow().getAttributes();
+        int targetMode = bExpand
+            ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER;
+        if (params.layoutInDisplayCutoutMode != targetMode)
+        {
+            params.layoutInDisplayCutoutMode = targetMode;
+            getWindow().setAttributes(params);
+        }
+    }
+}
+
+public void votvSetCutoutMode(final boolean bExpand)
+{
+    votvExpandCutout = bExpand;
+    UseDisplayCutout = bExpand;
+    try
+    {
+        getSharedPreferences("VotVDisplayPrefs", MODE_PRIVATE)
+            .edit()
+            .putBoolean("expandCutout", bExpand)
+            .apply();
+    }
+    catch (Exception ignored) {}
+
+    runOnUiThread(new Runnable()
+    {
+        @Override
+        public void run()
+        {
+            votvApplyCutoutWindowModeImmediate(bExpand);
+            final android.view.View decor = getWindow().getDecorView();
+            if (decor != null)
+            {
+                decor.requestLayout();
+                decor.requestApplyInsets();
+                decor.postDelayed(new Runnable()
+                {
+                    @Override
+                    public void run()
+                    {
+                        int w = decor.getWidth();
+                        int h = decor.getHeight();
+                        if (w &gt; 0 &amp;&amp; h &gt; 0)
+                        {
+                            try
+                            {
+                                nativeVotvOnCutoutLayoutChanged(w, h);
+                            }
+                            catch (UnsatisfiedLinkError ignored) {}
+                        }
+                    }
+                }, 80);
+            }
+        }
+    });
+}
         </insert>
     </gameActivityClassAdditions>
     <gameActivityOnCreateAdditions>
@@ -54,8 +125,28 @@ if (UseExternalFilesDir)
 {
     nativeVotvForceExternalFilePathBase();
 }
+bKeepScreenOn = true;
+getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+AndroidThunkJava_KeepScreenOn(true);
+try
+{
+    votvExpandCutout = getSharedPreferences("VotVDisplayPrefs", MODE_PRIVATE).getBoolean("expandCutout", true);
+}
+catch (Exception ignored)
+{
+    votvExpandCutout = true;
+}
+votvApplyCutoutWindowModeImmediate(votvExpandCutout);
 com.votv.probe.VotVPhoneSetupActivity.ensureCommandLineAsset(this);
 HasAllFiles = com.votv.probe.VotVPhoneSetupActivity.areAllRequiredFilesPresent(this);
         </insert>
     </gameActivityOnCreateAdditions>
+    <gameActivityOnResumeAdditions>
+        <insert>
+bKeepScreenOn = true;
+getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+AndroidThunkJava_KeepScreenOn(true);
+votvApplyCutoutWindowModeImmediate(votvExpandCutout);
+        </insert>
+    </gameActivityOnResumeAdditions>
 </root>

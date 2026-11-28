@@ -1,26 +1,42 @@
-# v0.1.0-beta — Первый бета-пререлиз (обновлённая автономная сборка)
+# v0.1.1-beta — Game Mode, разрешения и настройки полного экрана
 
-**Voices of the Void (Android ARM64 / Vulkan SM5)** + **Полная русская локализация (`Game.locres`, 19 263 ключа)** для телефона и ПК.
+Неофициальный Android ARM64 / Desktop Vulkan SM5 порт Voices of the Void и русский `Game.locres` (**19 263 ключа**) для Android и ПК.
 
-> **Важно (BYOA):** оригинальный `VotV-WindowsNoEditor.pak` (~8,17 ГБ) в релиз не входит. Получите официальную ПК-версию самостоятельно на [mrdrnose.itch.io/votv](https://mrdrnose.itch.io/votv). Подробности — в [README.md](README.md) и [DISCLAIMER.md](DISCLAIMER.md).
+**BYOA:** получите оригинал у **mrdrnose / EternityDev**: https://mrdrnose.itch.io/votv. `VotV-WindowsNoEditor.pak` не распространяется. [Установка и ограничения](https://github.com/ShavkatMoskvin/votv-android-port#readme), [DISCLAIMER](https://github.com/ShavkatMoskvin/votv-android-port/blob/main/DISCLAIMER.md).
 
-## Изменения обновлённой сборки `v0.1.0-beta`
+## Изменения APK
 
-- **Установка с телефона без ПК и без ADB:**
-  - `UE4CommandLine.txt` встроен внутрь `VotV-Android-Shipping-arm64.apk` (`assets/UE4CommandLine.txt`) и извлекается при старте.
-  - В APK добавлен экран `VotVPhoneSetupActivity` (подключён через `DownloadShim` и `MobileTouch_UPL.xml`) для импорта `.pak` / `.zip` или папки через системный Document Picker Android с проверкой SHA-256 патчей.
-  - В релиз добавлен единый архив **`VotV-Mobile-Patches.zip`** (Store-упаковка без сжатия всех 8 `.pak` патчей, ~1,35 ГБ) для удобного выбора одним файлом на телефоне.
-- **Живое переключение RU ↔ EN в кастомном UI:** панели настроек телефона, экранные кнопки HUD, редактор раскладки, оверлеи (телескоп, пинпад, терминал) и кнопки/бейдж `VotV_Coop` теперь динамически подстраиваются под язык игры (`FInternationalization`), оставляя все 26 культур оригинала рабочими.
-- **Включённые фиксы движка и рендера:** вода в обучении (`VotV-RenderStart_SM5_8_P.pak`), ландшафт/трава (`VotV-Fix_10..12_P.pak`), CPU-патчи (`VotV-ScriptCPU_1_P.pak`), санитайзер Adreno SPIR-V `SampleMask`, защита от бесконечной рекурсии Blueprint VM (`VmDepthGuard` в `script_gate.cpp`) и кэш `ConstantQNRT`.
+- Android Game Mode metadata и удержание экрана `FLAG_KEEP_SCREEN_ON`.
+- Разрешения 720p / 1080p / 1440p / Native Max и настройки выреза `bExpandCutout`.
+- Скомпилировано скрытие `ui_menu borders` и снятие aspect-ограничения в `FMobileAspectViewExtension::SetupViewPoint`.
+- Сохранены встроенный SAF-установщик, сенсорное управление, RU/EN мобильный UI, Adreno SampleMask sanitizer и защита Blueprint VM.
 
-## Список ассетов релиза
+## Проверки и открытые ошибки
 
-- `VotV-Android-Shipping-arm64.apk` — обновлённый ARM64 APK со встроенным `UE4CommandLine.txt` и экраном автономной настройки `VotVPhoneSetupActivity`
-- `VotV-Mobile-Patches.zip` — все 8 `.pak` патчей одним Store-ZIP архивом для импорта с телефона
-- `VotV-RenderStart_SM5_7_P.pak`, `VotV-RenderStart_SM5_8_P.pak`, `VotV-AndroidProbe_P.pak`, `VotV-Fix_10_P.pak`, `VotV-Fix_11_P.pak`, `VotV-Fix_12_P.pak`, `VotV-ScriptCPU_1_P.pak`
-- `VotV-RussianFull_99_P.pak` — полная русская локализация (`Game.locres`, 19 263 ключа) для Android и ПК
-- `UE4CommandLine.txt`, `SHA256SUMS.txt`, `install_android.cmd`, `install_android.ps1`, `install_pc_ru.ps1`
+По живым тестам владельца на OnePlus Pad OPD2403 (Android 15, экран 3000×2120) проверены Game Mode overlay, удержание экрана, переключение разрешения и полноэкранный геймплей; наблюдалось 60–74 FPS. Это не длительный бенчмарк на всех настройках.
 
-Все контрольные суммы зафиксированы в [`SHA256SUMS.txt`](SHA256SUMS.txt).
+Финальный фикс рамок меню/камеры скомпилирован (`BUILD_EXIT=0` по результату сборки владельца), **но именно этот APK ещё ждёт проверки на устройстве**. На RMX5011 остаётся вылет при возврате из фона (`SIGSEGV`, Adreno `vkCmdPipelineBarrier`); `DelayAcquireBackBuffer=1` не подтверждён повторным тестом. Длительная игра и мультиплеер не проверены для финального билда.
 
-Репозиторий и этот пререлиз **приватные**. Доступ возможен только с правами на репозиторий.
+APK: **67 367 420 байт**, SHA-256:
+
+```text
+f377c39838dd9de487c432e2452a5fe44a940f24813e722fba4ee0670e2ad60f
+```
+
+Патчи относительно предыдущего комплекта не менялись. Если восемь PAK уже совпадают по SHA-256, достаточно обновить APK поверх установленного приложения. Не удаляйте приложение ради обновления: сначала сохраните собственные данные.
+
+## 15 файлов
+
+- `VotV-Android-Shipping-arm64.apk`
+- `VotV-Mobile-Patches.zip` — те же восемь PAK одним ZIP (1 355 328 746 байт)
+- `VotV-AndroidProbe_P.pak`
+- `VotV-Fix_10_P.pak`, `VotV-Fix_11_P.pak`, `VotV-Fix_12_P.pak`
+- `VotV-RenderStart_SM5_7_P.pak`, `VotV-RenderStart_SM5_8_P.pak`
+- `VotV-RussianFull_99_P.pak`
+- `VotV-ScriptCPU_1_P.pak`
+- `UE4CommandLine.txt`, `SHA256SUMS.txt`
+- `install_android.ps1`, `install_android.cmd`, `install_pc_ru.ps1`
+
+Контрольные суммы всех 14 остальных файлов — в `SHA256SUMS.txt`. При установке с телефона скачайте APK и ZIP; через ADB — APK, восемь PAK, конфиг, манифест и установщики. Встроенный загрузчик патчей обращается к `v0.1.0-beta`, где те же PAK; APK берите из этого релиза.
+
+GitHub не назначает prerelease как `/releases/latest`, поэтому используйте прямую ссылку: https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta.

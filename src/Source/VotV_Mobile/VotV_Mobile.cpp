@@ -75,6 +75,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/GameModeBase.h"
 #include "Engine/GameInstance.h"
+#include "Kismet/KismetSystemLibrary.h"
 #include "GameFramework/Actor.h"
 #include "RHI.h"
 #include "RHICommandList.h"
@@ -1365,6 +1366,7 @@ private:
 		MarkMobileHangForeground();
 		FPlatformAtomics::AtomicStore(&GMobileAppInBackground, 0);
 		ApplyMobileMemoryLimits(TEXT("EnterForeground"), 32);
+		UKismetSystemLibrary::ControlScreensaver(false);
 	}
 
 	void OnApplicationWillDeactivate()
@@ -1438,6 +1440,7 @@ private:
 #if PLATFORM_ANDROID && PLATFORM_ANDROID_ARM64
 		BodySetupHook::Install();
 #endif
+		UKismetSystemLibrary::ControlScreensaver(false);
 		RunCompatibilitySweep(TEXT("PostEngineInit"));
 	}
 
@@ -1909,6 +1912,7 @@ private:
 		{
 			LastPostProcessSweepFrame = CurrentFrame;
 			RunPostProcessAndRetainerSweep(World);
+			EnforceMobileCameraAspect();
 #if PLATFORM_ANDROID
 			TickMobileHoverPostTick();
 #endif

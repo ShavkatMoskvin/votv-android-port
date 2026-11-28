@@ -120,6 +120,7 @@ public:
 			else if (ClassPath == TEXT("/Game/umg/interfaces/ui_UI.ui_UI_C")) { Candidates.HudWidgets.AddUnique(Widget); }
 			else if (ClassPath == TEXT("/Game/umg/interfaces/ui_settings.ui_settings_C")) { Candidates.SettingsWidgets.AddUnique(Widget); }
 			else if (ClassPath == TEXT("/Game/umg/components/uicomp_settingsSlot.uicomp_settingsSlot_C")) { Candidates.SettingsRows.AddUnique(Widget); }
+			else if (ClassPath == TEXT("/Game/umg/interfaces/ui_menu.ui_menu_C")) { Candidates.MenuWidgets.AddUnique(Widget); }
 #if PLATFORM_ANDROID
 			const FString ClassName = Widget->GetClass()->GetName();
 			if (ClassName.StartsWith(TEXT("ui_UI"))) { Candidates.HoverRoots.AddUnique(Widget); }
@@ -196,7 +197,7 @@ public:
 		Prune(Candidates.SkeletalMeshes);
 #endif
 		Prune(Candidates.TelescopeWidgets); Prune(Candidates.HudWidgets);
-		Prune(Candidates.SettingsWidgets); Prune(Candidates.SettingsRows);
+		Prune(Candidates.SettingsWidgets); Prune(Candidates.SettingsRows); Prune(Candidates.MenuWidgets);
 #if PLATFORM_ANDROID
 		Prune(Candidates.HoverRoots); Prune(Candidates.HoverTextWidgets);
 #endif

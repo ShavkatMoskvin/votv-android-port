@@ -697,9 +697,9 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 		TFunction<void()> OnStepChanged = nullptr,
 		TFunction<FString(float)> CustomFormat = nullptr)
 	{
-		TSharedRef<float> LastSaved = MakeShared<float>(GetVal());
-		const float ValueColWidth = CustomFormat ? 148.0f : 68.0f;
-		TSharedRef<SWidget> SliderControl = SNew(SHorizontalBox)
+	TSharedRef<float> LastSaved = MakeShared<float>(GetVal());
+	const float ValueColWidth = CustomFormat ? 188.0f : 72.0f;
+	TSharedRef<SWidget> SliderControl = SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0, 0, 10, 0)
 			[
 				SNew(SSlider).Style(&(*PanelSliderStyle)).SliderBarColor(SettingsBarColor).SliderHandleColor(SettingsThumbColor)
@@ -824,7 +824,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			+ SHorizontalBox::Slot().FillWidth(1.0f)
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 			[
-				SNew(SBox).MinDesiredWidth(210.0f).HeightOverride(34.0f)
+				SNew(SBox).MinDesiredWidth(232.0f).HeightOverride(34.0f)
 				[
 					SNew(SButton).ButtonStyle(&(*PanelButtonStyle)).IsFocusable(false)
 					.ContentPadding(FMargin(12, 2))
@@ -956,7 +956,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			.BodyBorderBackgroundColor(FLinearColor::Transparent)
 			.HeaderContent()
 			[
-				SNew(STextBlock).Text(FText::FromString(VotvMobText(TEXT("НАСТРОЙКИ ТЕЛЕФОНА — ИНТЕРФЕЙС"), TEXT("PHONE SETTINGS — INTERFACE"))))
+				SNew(STextBlock).Text(FText::FromString(VotvMobText(TEXT("НАСТРОЙКИ УСТРОЙСТВА — ИНТЕРФЕЙС"), TEXT("DEVICE SETTINGS — INTERFACE"))))
 				.Font(HeaderFont).ColorAndOpacity(SettingsSectionColor)
 			]
 			.BodyContent()[UiRows]);
@@ -972,13 +972,66 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			MakeUniqueObjectName(Owner->WidgetTree, UNativeWidgetHost::StaticClass(), TEXT("VotVMobileGraphicsSettings")));
 		TSharedRef<SVerticalBox> GfxRows = SNew(SVerticalBox);
 
-		AddSectionTitle(GfxRows, VotvMobText(TEXT("ГРАФИКА НА ТЕЛЕФОНЕ"), TEXT("PHONE GRAPHICS")), 10.0f);
+		AddSectionTitle(GfxRows, VotvMobText(TEXT("ЭКРАН И ГРАФИКА"), TEXT("DISPLAY & GRAPHICS")), 10.0f);
 		const TFunction<void()> ApplyCustomGraphics = [Alive, Gfx, ApplyAndSyncGraphics]()
 		{
 			if (!*Alive) { return; }
 			Gfx->QualityPreset = 4;
 			ApplyAndSyncGraphics();
 		};
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Разрешение экрана"), TEXT("Display Resolution")),
+			[Alive]()
+			{
+				if (!*Alive) { return FString(); }
+				const int32 Mode = GetMobileGraphicsSettings().DisplayScaleMode;
+				const FIntPoint Native = GetMobileNativeViewportSize();
+				const TCHAR* ModeLabel = nullptr;
+				switch (Mode)
+				{
+				case 1: ModeLabel = TEXT("1080p"); break;
+				case 2: ModeLabel = TEXT("1440p"); break;
+				case 3: ModeLabel = VotvMobText(TEXT("Макс."), TEXT("Native")); break;
+				default: ModeLabel = TEXT("720p"); break;
+				}
+				return FString::Printf(TEXT("%s (%dx%d)"), ModeLabel, Native.X, Native.Y);
+			},
+			[Alive, Gfx, ApplyAndSyncGraphics]()
+			{
+				if (!*Alive) { return; }
+				*Gfx = GetMobileGraphicsSettings();
+				Gfx->DisplayScaleMode = (Gfx->DisplayScaleMode + 1) % 4;
+				ApplyAndSyncGraphics();
+			});
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Полосы у выреза и краёв"), TEXT("Cutout & Screen Edges")),
+			[Alive]()
+			{
+				if (!*Alive) { return FString(); }
+				return GetMobileGraphicsSettings().bExpandCutout
+					? FString(VotvMobText(TEXT("Весь экран (Без полос)"), TEXT("Full Screen (No Bars)")))
+					: FString(VotvMobText(TEXT("С рамкой у выреза"), TEXT("Notch Safe Margin")));
+			},
+			[Alive, Gfx, ApplyAndSyncGraphics]()
+			{
+				if (!*Alive) { return; }
+				*Gfx = GetMobileGraphicsSettings();
+				Gfx->bExpandCutout = !Gfx->bExpandCutout;
+				ApplyAndSyncGraphics();
+			});
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Чёрные рамки (Меню и камеры)"), TEXT("Black Bars (Menu & Cams)")),
+			[Alive]()
+			{
+				if (!*Alive) { return FString(); }
+				return GetMobileGraphicsSettings().bUnlockAspectRatio
+					? FString(VotvMobText(TEXT("Убраны (Весь экран)"), TEXT("Removed (Full Screen)")))
+					: FString(VotvMobText(TEXT("Как в оригинале"), TEXT("Original Bars")));
+			},
+			[Alive, Gfx, ApplyAndSyncGraphics]()
+			{
+				if (!*Alive) { return; }
+				*Gfx = GetMobileGraphicsSettings();
+				Gfx->bUnlockAspectRatio = !Gfx->bUnlockAspectRatio;
+				ApplyAndSyncGraphics();
+			});
 		AddOptionRow(GfxRows, VotvMobText(TEXT("Профиль графики"), TEXT("Graphics Preset")),
 			[Alive]()
 			{
@@ -1171,8 +1224,8 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 		GfxRows->AddSlot().AutoHeight().Padding(FMargin(24, 8, 16, 4))
 		[
 			SNew(STextBlock).Text(FText::FromString(VotvMobText(
-				TEXT("Изменения здесь применяются сразу, а «Разрешение 3D» показывает реальный рендер в пикселях. Стандартные настройки игры ниже (включая выбор разрешения) тоже работают при нажатии «Применить»."),
-				TEXT("Changes here apply immediately, and \"3D Resolution\" shows the real pixel render size. Standard game settings below (including resolution presets) also apply when pressing Apply."))))
+				TEXT("Изменения применяются сразу: «Разрешение экрана» меняет чёткость интерфейса и буфера (720p..родное), а «Разрешение 3D» — масштаб самой 3D-сцены в пикселях."),
+				TEXT("Changes apply immediately: \"Display Resolution\" sets UI/buffer sharpness (720p..native), while \"3D Resolution\" controls 3D scene pixel scale."))))
 			.Font(HintFont).ColorAndOpacity(HintTextColor).AutoWrapText(true)
 		];
 		GfxRows->AddSlot().AutoHeight().Padding(FMargin(24, 6, 16, 12))
@@ -1191,6 +1244,9 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 					Gfx->MobileMSAA = 1;
 					Gfx->Brightness = 1.00f;
 					Gfx->bAutoExposure = false;
+					Gfx->DisplayScaleMode = 0;
+					Gfx->bExpandCutout = true;
+					Gfx->bUnlockAspectRatio = true;
 					ApplyAndSyncGraphics();
 				})
 			]
@@ -1205,7 +1261,7 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 			.BodyBorderBackgroundColor(FLinearColor::Transparent)
 			.HeaderContent()
 			[
-				SNew(STextBlock).Text(FText::FromString(VotvMobText(TEXT("НАСТРОЙКИ ТЕЛЕФОНА — ГРАФИКА"), TEXT("PHONE SETTINGS — GRAPHICS"))))
+				SNew(STextBlock).Text(FText::FromString(VotvMobText(TEXT("НАСТРОЙКИ УСТРОЙСТВА — ЭКРАН И ГРАФИКА"), TEXT("DEVICE SETTINGS — DISPLAY & GRAPHICS"))))
 				.Font(HeaderFont).ColorAndOpacity(SettingsSectionColor)
 			]
 			.BodyContent()[GfxRows]);

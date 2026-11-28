@@ -39,11 +39,20 @@ namespace VulkanDynamicAPI
 	extern VULKANRHI_API PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines;
 	extern VULKANRHI_API PFN_vkDestroyPipeline vkDestroyPipeline;
 	extern VULKANRHI_API PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
+	extern VULKANRHI_API PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
+	extern VULKANRHI_API PFN_vkEndCommandBuffer vkEndCommandBuffer;
+	extern VULKANRHI_API PFN_vkResetCommandBuffer vkResetCommandBuffer;
+	extern VULKANRHI_API PFN_vkFreeCommandBuffers vkFreeCommandBuffers;
+	extern VULKANRHI_API PFN_vkCreateImage vkCreateImage;
+	extern VULKANRHI_API PFN_vkDestroyImage vkDestroyImage;
+	extern VULKANRHI_API PFN_vkGetSwapchainImagesKHR vkGetSwapchainImagesKHR;
+	extern VULKANRHI_API PFN_vkDestroySwapchainKHR vkDestroySwapchainKHR;
 }
 
 namespace
 {
 FCriticalSection GVulkanDiagMutex;
+FCriticalSection GBarrierStateMutex;
 bool GVulkanDiagInstalled = false;
 
 PFN_vkGetDeviceProcAddr GOrigGetDeviceProcAddr = nullptr;
@@ -58,7 +67,129 @@ PFN_vkDestroyRenderPass GOrigDestroyRenderPass = nullptr;
 PFN_vkCreateGraphicsPipelines GOrigCreateGraphicsPipelines = nullptr;
 PFN_vkDestroyPipeline GOrigDestroyPipeline = nullptr;
 PFN_vkCmdPipelineBarrier GOrigCmdPipelineBarrier = nullptr;
+PFN_vkBeginCommandBuffer GOrigBeginCommandBuffer = nullptr;
+PFN_vkEndCommandBuffer GOrigEndCommandBuffer = nullptr;
+PFN_vkResetCommandBuffer GOrigResetCommandBuffer = nullptr;
+PFN_vkFreeCommandBuffers GOrigFreeCommandBuffers = nullptr;
+PFN_vkCreateImage GOrigCreateImage = nullptr;
+PFN_vkDestroyImage GOrigDestroyImage = nullptr;
+PFN_vkGetSwapchainImagesKHR GOrigGetSwapchainImagesKHR = nullptr;
+PFN_vkDestroySwapchainKHR GOrigDestroySwapchainKHR = nullptr;
 FThreadSafeCounter GNullImageBarrierCalls;
+FThreadSafeCounter GEndedCmdBarrierSkips;
+FThreadSafeCounter GDeadImageBarrierSkips;
+TSet<uint64> GEndedCmdBuffers;
+TSet<uint64> GDeadImages;
+TMap<uint64, TArray<uint64>> GSwapchainImages;
+
+VkResult VKAPI_CALL Hook_vkBeginCommandBuffer(VkCommandBuffer CommandBuffer, const VkCommandBufferBeginInfo* BeginInfo)
+{
+	const VkResult Res = GOrigBeginCommandBuffer(CommandBuffer, BeginInfo);
+	if (Res == VK_SUCCESS && CommandBuffer != VK_NULL_HANDLE)
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		GEndedCmdBuffers.Remove(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
+	}
+	return Res;
+}
+
+VkResult VKAPI_CALL Hook_vkEndCommandBuffer(VkCommandBuffer CommandBuffer)
+{
+	if (CommandBuffer != VK_NULL_HANDLE)
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		GEndedCmdBuffers.Add(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
+	}
+	return GOrigEndCommandBuffer(CommandBuffer);
+}
+
+VkResult VKAPI_CALL Hook_vkResetCommandBuffer(VkCommandBuffer CommandBuffer, VkCommandBufferResetFlags Flags)
+{
+	if (CommandBuffer != VK_NULL_HANDLE)
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		GEndedCmdBuffers.Add(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
+	}
+	return GOrigResetCommandBuffer(CommandBuffer, Flags);
+}
+
+void VKAPI_CALL Hook_vkFreeCommandBuffers(
+	VkDevice Device, VkCommandPool CommandPool, uint32 CommandBufferCount, const VkCommandBuffer* CommandBuffers)
+{
+	if (CommandBuffers && CommandBufferCount > 0)
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		for (uint32 Index = 0; Index < CommandBufferCount; ++Index)
+		{
+			if (CommandBuffers[Index] != VK_NULL_HANDLE)
+			{
+				GEndedCmdBuffers.Add(uint64(reinterpret_cast<uintptr_t>(CommandBuffers[Index])));
+			}
+		}
+	}
+	GOrigFreeCommandBuffers(Device, CommandPool, CommandBufferCount, CommandBuffers);
+}
+
+VkResult VKAPI_CALL Hook_vkCreateImage(
+	VkDevice Device, const VkImageCreateInfo* CreateInfo, const VkAllocationCallbacks* Allocator, VkImage* OutImage)
+{
+	const VkResult Res = GOrigCreateImage(Device, CreateInfo, Allocator, OutImage);
+	if (Res == VK_SUCCESS && OutImage && *OutImage != VK_NULL_HANDLE)
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		GDeadImages.Remove(uint64(*OutImage));
+	}
+	return Res;
+}
+
+void VKAPI_CALL Hook_vkDestroyImage(VkDevice Device, VkImage Image, const VkAllocationCallbacks* Allocator)
+{
+	if (Image != VK_NULL_HANDLE)
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		GDeadImages.Add(uint64(Image));
+	}
+	GOrigDestroyImage(Device, Image, Allocator);
+}
+
+VkResult VKAPI_CALL Hook_vkGetSwapchainImagesKHR(
+	VkDevice Device, VkSwapchainKHR Swapchain, uint32* SwapchainImageCount, VkImage* SwapchainImages)
+{
+	const VkResult Res = GOrigGetSwapchainImagesKHR(Device, Swapchain, SwapchainImageCount, SwapchainImages);
+	if ((Res == VK_SUCCESS || Res == VK_INCOMPLETE) && Swapchain != VK_NULL_HANDLE && SwapchainImageCount && SwapchainImages)
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		TArray<uint64>& Tracked = GSwapchainImages.FindOrAdd(uint64(Swapchain));
+		for (uint32 Index = 0; Index < *SwapchainImageCount; ++Index)
+		{
+			const VkImage Img = SwapchainImages[Index];
+			if (Img != VK_NULL_HANDLE)
+			{
+				GDeadImages.Remove(uint64(Img));
+				Tracked.AddUnique(uint64(Img));
+			}
+		}
+	}
+	return Res;
+}
+
+void VKAPI_CALL Hook_vkDestroySwapchainKHR(
+	VkDevice Device, VkSwapchainKHR Swapchain, const VkAllocationCallbacks* Allocator)
+{
+	if (Swapchain != VK_NULL_HANDLE)
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		if (TArray<uint64>* Images = GSwapchainImages.Find(uint64(Swapchain)))
+		{
+			for (uint64 Handle : *Images)
+			{
+				GDeadImages.Add(Handle);
+			}
+			GSwapchainImages.Remove(uint64(Swapchain));
+		}
+	}
+	GOrigDestroySwapchainKHR(Device, Swapchain, Allocator);
+}
 
 VKAPI_ATTR void VKAPI_CALL Hook_vkCmdPipelineBarrier(
 	VkCommandBuffer CommandBuffer, VkPipelineStageFlags SrcStageMask, VkPipelineStageFlags DstStageMask,
@@ -66,43 +197,143 @@ VKAPI_ATTR void VKAPI_CALL Hook_vkCmdPipelineBarrier(
 	uint32 BufferBarrierCount, const VkBufferMemoryBarrier* BufferBarriers,
 	uint32 ImageBarrierCount, const VkImageMemoryBarrier* ImageBarriers)
 {
-	uint32 FirstMissingImage = 0;
-	while (FirstMissingImage < ImageBarrierCount && ImageBarriers[FirstMissingImage].image != VK_NULL_HANDLE)
+	if (CommandBuffer == VK_NULL_HANDLE)
 	{
-		++FirstMissingImage;
+		return;
 	}
-	if (FirstMissingImage == ImageBarrierCount)
+
+	bool bCmdEnded = false;
+	bool bHasDeadImage = false;
+	{
+		FScopeLock Lock(&GBarrierStateMutex);
+		bCmdEnded = GEndedCmdBuffers.Contains(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
+		if (!bCmdEnded && ImageBarriers && ImageBarrierCount > 0 && GDeadImages.Num() > 0)
+		{
+			for (uint32 Index = 0; Index < ImageBarrierCount; ++Index)
+			{
+				if (ImageBarriers[Index].image != VK_NULL_HANDLE && GDeadImages.Contains(uint64(ImageBarriers[Index].image)))
+				{
+					bHasDeadImage = true;
+					break;
+				}
+			}
+		}
+	}
+
+	if (bCmdEnded)
+	{
+		const int32 Skips = GEndedCmdBarrierSkips.Increment();
+		if (Skips <= 8)
+		{
+			__android_log_print(ANDROID_LOG_WARN, "VotVVulkan",
+				"MOBILE_VULKAN_ENDED_CMDBUFFER_BARRIER_SKIPPED: call=%d imgCount=%u bufCount=%u memCount=%u",
+				Skips, ImageBarrierCount, BufferBarrierCount, MemoryBarrierCount);
+		}
+		return;
+	}
+
+	bool bBadBuffer = false;
+	if (BufferBarrierCount > 0)
+	{
+		if (!BufferBarriers)
+		{
+			bBadBuffer = true;
+		}
+		else
+		{
+			for (uint32 Index = 0; Index < BufferBarrierCount; ++Index)
+			{
+				if (BufferBarriers[Index].buffer == VK_NULL_HANDLE)
+				{
+					bBadBuffer = true;
+					break;
+				}
+			}
+		}
+	}
+
+	uint32 FirstMissingImage = 0;
+	if (ImageBarriers)
+	{
+		while (FirstMissingImage < ImageBarrierCount && ImageBarriers[FirstMissingImage].image != VK_NULL_HANDLE)
+		{
+			++FirstMissingImage;
+		}
+	}
+	else if (ImageBarrierCount > 0)
+	{
+		FirstMissingImage = 0;
+	}
+
+	if (FirstMissingImage == ImageBarrierCount && !bHasDeadImage && !bBadBuffer)
 	{
 		GOrigCmdPipelineBarrier(CommandBuffer, SrcStageMask, DstStageMask, DependencyFlags,
 			MemoryBarrierCount, MemoryBarriers, BufferBarrierCount, BufferBarriers, ImageBarrierCount, ImageBarriers);
 		return;
 	}
 
-	// UE's Shipping transition path can submit a barrier for an image with
-	// no handle. Preserve synchronization for the remaining resources.
-	TArray<VkImageMemoryBarrier, TInlineAllocator<8>> ValidImages;
-	ValidImages.Reserve(ImageBarrierCount - 1);
-	ValidImages.Append(ImageBarriers, FirstMissingImage);
-	for (uint32 Index = FirstMissingImage + 1; Index < ImageBarrierCount; ++Index)
+	// UE's Shipping transition path can submit a barrier for an image or buffer with
+	// no handle or a swapchain image destroyed during pause/sleep. Preserve valid sync only.
+	TArray<VkBufferMemoryBarrier, TInlineAllocator<8>> ValidBuffers;
+	if (BufferBarrierCount > 0 && BufferBarriers)
 	{
-		if (ImageBarriers[Index].image != VK_NULL_HANDLE)
+		for (uint32 Index = 0; Index < BufferBarrierCount; ++Index)
 		{
-			ValidImages.Add(ImageBarriers[Index]);
+			if (BufferBarriers[Index].buffer != VK_NULL_HANDLE)
+			{
+				ValidBuffers.Add(BufferBarriers[Index]);
+			}
 		}
 	}
-	const int32 GuardedCall = GNullImageBarrierCalls.Increment();
-	if (GuardedCall <= 8)
+
+	TArray<VkImageMemoryBarrier, TInlineAllocator<8>> ValidImages;
+	if (ImageBarrierCount > 0 && ImageBarriers)
 	{
-		const VkImageMemoryBarrier& Missing = ImageBarriers[FirstMissingImage];
-		__android_log_print(ANDROID_LOG_WARN, "VotVVulkan",
-			"MOBILE_VULKAN_NULL_IMAGE_BARRIER: call=%d dropped=%u remaining=%d oldLayout=%d newLayout=%d aspect=%u baseMip=%u mipCount=%u baseLayer=%u layerCount=%u",
-			GuardedCall, ImageBarrierCount - uint32(ValidImages.Num()), ValidImages.Num(), int32(Missing.oldLayout),
-			int32(Missing.newLayout), Missing.subresourceRange.aspectMask, Missing.subresourceRange.baseMipLevel,
-			Missing.subresourceRange.levelCount, Missing.subresourceRange.baseArrayLayer, Missing.subresourceRange.layerCount);
+		FScopeLock Lock(&GBarrierStateMutex);
+		ValidImages.Reserve(ImageBarrierCount);
+		for (uint32 Index = 0; Index < ImageBarrierCount; ++Index)
+		{
+			const VkImage Img = ImageBarriers[Index].image;
+			if (Img != VK_NULL_HANDLE && !GDeadImages.Contains(uint64(Img)))
+			{
+				ValidImages.Add(ImageBarriers[Index]);
+			}
+		}
 	}
+
+	if (FirstMissingImage < ImageBarrierCount && ImageBarriers)
+	{
+		const int32 GuardedCall = GNullImageBarrierCalls.Increment();
+		if (GuardedCall <= 8)
+		{
+			const VkImageMemoryBarrier& Missing = ImageBarriers[FirstMissingImage];
+			__android_log_print(ANDROID_LOG_WARN, "VotVVulkan",
+				"MOBILE_VULKAN_NULL_IMAGE_BARRIER: call=%d dropped=%u remaining=%d oldLayout=%d newLayout=%d aspect=%u baseMip=%u mipCount=%u baseLayer=%u layerCount=%u",
+				GuardedCall, ImageBarrierCount - uint32(ValidImages.Num()), ValidImages.Num(), int32(Missing.oldLayout),
+				int32(Missing.newLayout), Missing.subresourceRange.aspectMask, Missing.subresourceRange.baseMipLevel,
+				Missing.subresourceRange.levelCount, Missing.subresourceRange.baseArrayLayer, Missing.subresourceRange.layerCount);
+		}
+	}
+	if (bHasDeadImage)
+	{
+		const int32 DeadSkips = GDeadImageBarrierSkips.Increment();
+		if (DeadSkips <= 8)
+		{
+			__android_log_print(ANDROID_LOG_WARN, "VotVVulkan",
+				"MOBILE_VULKAN_DEAD_IMAGE_BARRIER_DROPPED: call=%d imgBefore=%u imgAfter=%d",
+				DeadSkips, ImageBarrierCount, ValidImages.Num());
+		}
+	}
+
+	if (MemoryBarrierCount == 0 && ValidBuffers.Num() == 0 && ValidImages.Num() == 0)
+	{
+		return;
+	}
+
 	GOrigCmdPipelineBarrier(CommandBuffer, SrcStageMask, DstStageMask, DependencyFlags,
-		MemoryBarrierCount, MemoryBarriers, BufferBarrierCount, BufferBarriers,
-		ValidImages.Num(), ValidImages.Num() > 0 ? ValidImages.GetData() : nullptr);
+		MemoryBarrierCount, MemoryBarriers,
+		uint32(ValidBuffers.Num()), ValidBuffers.Num() > 0 ? ValidBuffers.GetData() : nullptr,
+		uint32(ValidImages.Num()), ValidImages.Num() > 0 ? ValidImages.GetData() : nullptr);
 }
 
 struct FTrackedShaderModule
@@ -1244,6 +1475,32 @@ void InstallMobileVulkanPsoDiag()
 	{
 		GOrigCmdPipelineBarrier = VulkanDynamicAPI::vkCmdPipelineBarrier;
 		VulkanDynamicAPI::vkCmdPipelineBarrier = &Hook_vkCmdPipelineBarrier;
+		if (VulkanDynamicAPI::vkBeginCommandBuffer && VulkanDynamicAPI::vkEndCommandBuffer &&
+			VulkanDynamicAPI::vkResetCommandBuffer && VulkanDynamicAPI::vkFreeCommandBuffers)
+		{
+			GOrigBeginCommandBuffer = VulkanDynamicAPI::vkBeginCommandBuffer;
+			GOrigEndCommandBuffer = VulkanDynamicAPI::vkEndCommandBuffer;
+			GOrigResetCommandBuffer = VulkanDynamicAPI::vkResetCommandBuffer;
+			GOrigFreeCommandBuffers = VulkanDynamicAPI::vkFreeCommandBuffers;
+			VulkanDynamicAPI::vkBeginCommandBuffer = &Hook_vkBeginCommandBuffer;
+			VulkanDynamicAPI::vkEndCommandBuffer = &Hook_vkEndCommandBuffer;
+			VulkanDynamicAPI::vkResetCommandBuffer = &Hook_vkResetCommandBuffer;
+			VulkanDynamicAPI::vkFreeCommandBuffers = &Hook_vkFreeCommandBuffers;
+		}
+		if (VulkanDynamicAPI::vkCreateImage && VulkanDynamicAPI::vkDestroyImage)
+		{
+			GOrigCreateImage = VulkanDynamicAPI::vkCreateImage;
+			GOrigDestroyImage = VulkanDynamicAPI::vkDestroyImage;
+			VulkanDynamicAPI::vkCreateImage = &Hook_vkCreateImage;
+			VulkanDynamicAPI::vkDestroyImage = &Hook_vkDestroyImage;
+		}
+		if (VulkanDynamicAPI::vkGetSwapchainImagesKHR && VulkanDynamicAPI::vkDestroySwapchainKHR)
+		{
+			GOrigGetSwapchainImagesKHR = VulkanDynamicAPI::vkGetSwapchainImagesKHR;
+			GOrigDestroySwapchainKHR = VulkanDynamicAPI::vkDestroySwapchainKHR;
+			VulkanDynamicAPI::vkGetSwapchainImagesKHR = &Hook_vkGetSwapchainImagesKHR;
+			VulkanDynamicAPI::vkDestroySwapchainKHR = &Hook_vkDestroySwapchainKHR;
+		}
 		__android_log_write(ANDROID_LOG_INFO, "VotVVulkan", "MOBILE_VULKAN_NULL_IMAGE_GUARD_INSTALLED");
 	}
 	GVulkanDiagInstalled = true;
@@ -1266,6 +1523,38 @@ void ShutdownMobileVulkanPsoDiag()
 	if (VulkanDynamicAPI::vkCmdPipelineBarrier == &Hook_vkCmdPipelineBarrier)
 	{
 		VulkanDynamicAPI::vkCmdPipelineBarrier = GOrigCmdPipelineBarrier;
+	}
+	if (VulkanDynamicAPI::vkBeginCommandBuffer == &Hook_vkBeginCommandBuffer)
+	{
+		VulkanDynamicAPI::vkBeginCommandBuffer = GOrigBeginCommandBuffer;
+	}
+	if (VulkanDynamicAPI::vkEndCommandBuffer == &Hook_vkEndCommandBuffer)
+	{
+		VulkanDynamicAPI::vkEndCommandBuffer = GOrigEndCommandBuffer;
+	}
+	if (VulkanDynamicAPI::vkResetCommandBuffer == &Hook_vkResetCommandBuffer)
+	{
+		VulkanDynamicAPI::vkResetCommandBuffer = GOrigResetCommandBuffer;
+	}
+	if (VulkanDynamicAPI::vkFreeCommandBuffers == &Hook_vkFreeCommandBuffers)
+	{
+		VulkanDynamicAPI::vkFreeCommandBuffers = GOrigFreeCommandBuffers;
+	}
+	if (VulkanDynamicAPI::vkCreateImage == &Hook_vkCreateImage)
+	{
+		VulkanDynamicAPI::vkCreateImage = GOrigCreateImage;
+	}
+	if (VulkanDynamicAPI::vkDestroyImage == &Hook_vkDestroyImage)
+	{
+		VulkanDynamicAPI::vkDestroyImage = GOrigDestroyImage;
+	}
+	if (VulkanDynamicAPI::vkGetSwapchainImagesKHR == &Hook_vkGetSwapchainImagesKHR)
+	{
+		VulkanDynamicAPI::vkGetSwapchainImagesKHR = GOrigGetSwapchainImagesKHR;
+	}
+	if (VulkanDynamicAPI::vkDestroySwapchainKHR == &Hook_vkDestroySwapchainKHR)
+	{
+		VulkanDynamicAPI::vkDestroySwapchainKHR = GOrigDestroySwapchainKHR;
 	}
 	if (VulkanDynamicAPI::vkCreateRenderPass == &Hook_vkCreateRenderPass)
 	{
@@ -1304,6 +1593,12 @@ void ShutdownMobileVulkanPsoDiag()
 		VulkanDynamicAPI::vkGetDeviceProcAddr = GOrigGetDeviceProcAddr;
 	}
 
+	{
+		FScopeLock BarrierLock(&GBarrierStateMutex);
+		GEndedCmdBuffers.Empty();
+		GDeadImages.Empty();
+		GSwapchainImages.Empty();
+	}
 	GTrackedShaders.Empty();
 	GTrackedSetLayouts.Empty();
 	GTrackedPipelineLayouts.Empty();

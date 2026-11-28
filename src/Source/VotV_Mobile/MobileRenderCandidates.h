@@ -35,6 +35,7 @@ struct FMobileRenderCandidates
 	TArray<TWeakObjectPtr<UUserWidget>> HudWidgets;
 	TArray<TWeakObjectPtr<UUserWidget>> SettingsWidgets;
 	TArray<TWeakObjectPtr<UUserWidget>> SettingsRows;
+	TArray<TWeakObjectPtr<UUserWidget>> MenuWidgets;
 	TArray<TWeakObjectPtr<UUserWidget>> HoverRoots;
 	TArray<TWeakObjectPtr<UUserWidget>> HoverTextWidgets;
 	TArray<TWeakObjectPtr<UClass>> PinpadActorClasses;

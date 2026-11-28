@@ -20,6 +20,9 @@ struct FMobileGraphicsSettings
 	int32 DetailLevel = 1; // 0 = Economy, 1 = Medium, 2 = High
 	float Brightness = 1.0f; // 0.50..2.00 UI brightness/gamma multiplier
 	bool bAutoExposure = false; // Optional PC-like eye adaptation (r.EyeAdaptationQuality=2)
+	int32 DisplayScaleMode = 0; // 0 = 720p (1.0), 1 = 1080p (1.5), 2 = 1440p (2.0), 3 = Native Max (0.0)
+	bool bExpandCutout = true; // Expand into camera cutout / edges on phones
+	bool bUnlockAspectRatio = true; // Remove 16:9 black bars on constrained cameras (e.g. menu)
 };
 
 // Populates preset-owned fields (0..2) while preserving PortalScale, TargetFPS, AAMode, and MobileMSAA.
@@ -35,6 +38,7 @@ void ShutdownMobileGraphicsBudget();
 FMobileGraphicsSettings GetMobileGraphicsSettings();
 int32 GetMobileCpuParticleCap();
 void ApplyMobileGraphicsSettings(const FMobileGraphicsSettings& Settings);
+void EnforceMobileCameraAspect();
 void NotifyMobileGraphicsPreLoad();
 void NotifyMobileGraphicsPostLoad();
 void NotifyGameGraphicsApplied();

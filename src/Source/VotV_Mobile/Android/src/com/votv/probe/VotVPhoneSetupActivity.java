@@ -181,6 +181,7 @@ public class VotVPhoneSetupActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         ruMode = Locale.getDefault().getLanguage().toLowerCase(Locale.US).startsWith("ru");
         ensureCommandLineAsset(this);
         File paks = getPaksDir(this);

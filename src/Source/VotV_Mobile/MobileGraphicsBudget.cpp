@@ -4,8 +4,12 @@
 #include "VotV_Mobile.h"
 
 #include "Blueprint/UserWidget.h"
+#include "Blueprint/WidgetTree.h"
 #include "Camera/CameraComponent.h"
+#include "Camera/PlayerCameraManager.h"
+#include "Components/CanvasPanel.h"
 #include "Components/PostProcessComponent.h"
+#include "SceneViewExtension.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/PostProcessVolume.h"
@@ -29,8 +33,17 @@
 #include "UObject/UObjectIterator.h"
 #include "UObject/UnrealType.h"
 
-#if PLATFORM_ANDROID && UE_BUILD_SHIPPING
+#if PLATFORM_ANDROID
+#include "Android/AndroidJavaEnv.h"
+#include "Android/AndroidWindow.h"
+#include "Async/Async.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Misc/CoreDelegates.h"
+#include "Widgets/SViewport.h"
+#include <jni.h>
+#if UE_BUILD_SHIPPING
 #include <android/log.h>
+#endif
 #endif
 
 namespace
@@ -55,7 +68,7 @@ const FMobilePresetDefaults PresetDefaults[] = {
 };
 #if PLATFORM_ANDROID
 const TCHAR* Section = TEXT("VotVMobile.Graphics");
-const int32 CurrentBudgetVersion = 8;
+const int32 CurrentBudgetVersion = 9;
 UFunction* CreateFunction = nullptr;
 FNativeFuncPtr OriginalCreate = nullptr;
 UFunction* ConsoleCommandFunction = nullptr;
@@ -566,7 +579,281 @@ void SaveMobileGraphicsSettingsToConfig()
 	GConfig->SetInt(Section, TEXT("DetailLevel"), Settings.DetailLevel, GGameUserSettingsIni);
 	GConfig->SetFloat(Section, TEXT("Brightness"), Settings.Brightness, GGameUserSettingsIni);
 	GConfig->SetBool(Section, TEXT("AutoExposure"), Settings.bAutoExposure, GGameUserSettingsIni);
+	GConfig->SetInt(Section, TEXT("DisplayScaleMode"), Settings.DisplayScaleMode, GGameUserSettingsIni);
+	GConfig->SetBool(Section, TEXT("ExpandCutout"), Settings.bExpandCutout, GGameUserSettingsIni);
+	GConfig->SetBool(Section, TEXT("UnlockAspectRatio"), Settings.bUnlockAspectRatio, GGameUserSettingsIni);
 	GConfig->Flush(false, GGameUserSettingsIni);
+}
+
+int32 AppliedCutoutState = -1;
+TMap<FObjectKey, uint8> CameraOriginalConstrainAspect;
+TMap<FObjectKey, uint8> ManagerOriginalConstrainAspect;
+TSet<FObjectKey> InspectedMenuWidgets;
+TArray<TWeakObjectPtr<UCanvasPanel>> CachedMenuBorderPanels;
+TMap<FObjectKey, uint8> MenuBorderOriginalVisibility;
+TSet<FObjectKey> LoggedViewExtTargets;
+
+class FMobileAspectViewExtension final : public FSceneViewExtensionBase
+{
+public:
+	explicit FMobileAspectViewExtension(const FAutoRegister& AutoReg)
+		: FSceneViewExtensionBase(AutoReg)
+	{
+	}
+
+	virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override {}
+	virtual void SetupView(FSceneViewFamily& InViewFamily, FSceneView& InView) override {}
+	virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override {}
+	virtual void PreRenderViewFamily_RenderThread(FRHICommandListImmediate& RHICmdList, FSceneViewFamily& InViewFamily) override {}
+	virtual void PreRenderView_RenderThread(FRHICommandListImmediate& RHICmdList, FSceneView& InView) override {}
+	virtual int32 GetPriority() const override { return -1000; }
+
+	virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override
+	{
+		return Settings.bUnlockAspectRatio;
+	}
+
+	virtual void SetupViewPoint(APlayerController* Player, FMinimalViewInfo& InViewInfo) override
+	{
+		if (Settings.bUnlockAspectRatio && InViewInfo.bConstrainAspectRatio)
+		{
+			InViewInfo.bConstrainAspectRatio = false;
+			if (const UObject* TargetObj = Player ? Cast<UObject>(Player->GetViewTarget()) : nullptr)
+			{
+				const FObjectKey TargetKey(TargetObj);
+				if (!LoggedViewExtTargets.Contains(TargetKey))
+				{
+					LoggedViewExtTargets.Add(TargetKey);
+				#if UE_BUILD_SHIPPING
+					__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+						"MOBILE_VIEWEXT_ASPECT: target=%s constrain=0",
+						TCHAR_TO_UTF8(*TargetObj->GetPathName()));
+				#else
+					UE_LOG(LogTemp, Display, TEXT("MOBILE_VIEWEXT_ASPECT: target=%s constrain=0"),
+						*TargetObj->GetPathName());
+				#endif
+				}
+			}
+		}
+	}
+};
+
+TSharedPtr<FMobileAspectViewExtension, ESPMode::ThreadSafe> AspectViewExtension;
+
+void EnsureAspectViewExtensionRegistered()
+{
+	if (!AspectViewExtension.IsValid() && GEngine && GEngine->ViewExtensions.IsValid())
+	{
+		AspectViewExtension = FSceneViewExtensions::NewExtension<FMobileAspectViewExtension>();
+	}
+}
+
+float DisplayScaleModeToCSF(int32 Mode)
+{
+	switch (FMath::Clamp(Mode, 0, 3))
+	{
+	case 1: return 1.5f;
+	case 2: return 2.0f;
+	case 3: return 0.0f;
+	default: return 1.0f;
+	}
+}
+
+void ApplyDisplayScaleFactor()
+{
+	IConsoleVariable* CVarCSF = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MobileContentScaleFactor"));
+	if (!CVarCSF || CVarCSF->TestFlags(ECVF_ReadOnly) || (CVarCSF->GetFlags() & ECVF_SetByMask) == ECVF_SetByCommandline)
+	{
+		return;
+	}
+	const float TargetCSF = DisplayScaleModeToCSF(Settings.DisplayScaleMode);
+	const float Before = CVarCSF->GetFloat();
+	if (!FMath::IsNearlyEqual(Before, TargetCSF, 0.01f))
+	{
+		CVarCSF->ClearFlags(ECVF_SetByMask);
+		CVarCSF->Set(TargetCSF, ECVF_SetByConsole);
+	#if UE_BUILD_SHIPPING
+		__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+			"MOBILE_DISPLAY_SCALE_FACTOR: mode=%d csf=%.2f -> %.2f",
+			Settings.DisplayScaleMode, Before, TargetCSF);
+	#else
+		UE_LOG(LogTemp, Display, TEXT("MOBILE_DISPLAY_SCALE_FACTOR: mode=%d csf=%.2f -> %.2f"),
+			Settings.DisplayScaleMode, Before, TargetCSF);
+	#endif
+	}
+}
+
+void ApplyCutoutSetting()
+{
+	const int32 DesiredState = Settings.bExpandCutout ? 1 : 0;
+	if (AppliedCutoutState == DesiredState)
+	{
+		return;
+	}
+	JNIEnv* Env = AndroidJavaEnv::GetJavaEnv(true);
+	jobject Activity = AndroidJavaEnv::GetGameActivityThis();
+	if (!Env || !Activity)
+	{
+		return;
+	}
+	jclass ActivityClass = Env->GetObjectClass(Activity);
+	if (!ActivityClass)
+	{
+		return;
+	}
+	jmethodID Method = Env->GetMethodID(ActivityClass, "votvSetCutoutMode", "(Z)V");
+	Env->DeleteLocalRef(ActivityClass);
+	if (Method)
+	{
+		Env->CallVoidMethod(Activity, Method, Settings.bExpandCutout ? JNI_TRUE : JNI_FALSE);
+		if (Env->ExceptionCheck())
+		{
+			Env->ExceptionClear();
+		}
+		else
+		{
+			AppliedCutoutState = DesiredState;
+		#if UE_BUILD_SHIPPING
+			__android_log_print(ANDROID_LOG_INFO, "VotVDisplay", "MOBILE_DISPLAY_CUTOUT: expand=%d", DesiredState);
+		#else
+			UE_LOG(LogTemp, Display, TEXT("MOBILE_DISPLAY_CUTOUT: expand=%d"), DesiredState);
+		#endif
+		}
+	}
+}
+
+void ApplyMenuBorderSettings(const FMobileRenderCandidates& Candidates)
+{
+	for (const TWeakObjectPtr<UUserWidget>& WeakMenu : Candidates.MenuWidgets)
+	{
+		UUserWidget* Menu = WeakMenu.Get();
+		if (!IsValid(Menu) || Menu->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) || !Menu->WidgetTree)
+		{
+			continue;
+		}
+		const FObjectKey MenuKey(Menu);
+		if (!InspectedMenuWidgets.Contains(MenuKey))
+		{
+			InspectedMenuWidgets.Add(MenuKey);
+			Menu->WidgetTree->ForEachWidget([](UWidget* Widget)
+			{
+				UCanvasPanel* Panel = Cast<UCanvasPanel>(Widget);
+				if (!IsValid(Panel))
+				{
+					return;
+				}
+				const FString PanelName = Panel->GetName();
+				if (PanelName.Equals(TEXT("borders"), ESearchCase::IgnoreCase) ||
+					PanelName.StartsWith(TEXT("borders_"), ESearchCase::IgnoreCase))
+				{
+					CachedMenuBorderPanels.AddUnique(TWeakObjectPtr<UCanvasPanel>(Panel));
+				}
+			});
+		}
+	}
+
+	for (int32 Idx = CachedMenuBorderPanels.Num() - 1; Idx >= 0; --Idx)
+	{
+		UCanvasPanel* Panel = CachedMenuBorderPanels[Idx].Get();
+		if (!IsValid(Panel))
+		{
+			CachedMenuBorderPanels.RemoveAtSwap(Idx, 1, false);
+			continue;
+		}
+		const FObjectKey Key(Panel);
+		uint8* OriginalVis = MenuBorderOriginalVisibility.Find(Key);
+		if (!OriginalVis)
+		{
+			const uint8 CurVis = static_cast<uint8>(Panel->GetVisibility());
+			MenuBorderOriginalVisibility.Add(Key, CurVis);
+			OriginalVis = MenuBorderOriginalVisibility.Find(Key);
+		}
+		const ESlateVisibility DesiredVis = Settings.bUnlockAspectRatio
+			? ESlateVisibility::Collapsed
+			: static_cast<ESlateVisibility>(*OriginalVis);
+		if (Panel->GetVisibility() != DesiredVis)
+		{
+			Panel->SetVisibility(DesiredVis);
+		#if UE_BUILD_SHIPPING
+			__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+				"MOBILE_MENU_BORDERS: panel=%s vis=%d (orig=%d unlock=%d)",
+				TCHAR_TO_UTF8(*Panel->GetPathName()), static_cast<int32>(DesiredVis),
+				int32(*OriginalVis), Settings.bUnlockAspectRatio ? 1 : 0);
+		#else
+			UE_LOG(LogTemp, Display, TEXT("MOBILE_MENU_BORDERS: panel=%s vis=%d (orig=%d unlock=%d)"),
+				*Panel->GetPathName(), static_cast<int32>(DesiredVis),
+				int32(*OriginalVis), Settings.bUnlockAspectRatio ? 1 : 0);
+		#endif
+		}
+	}
+}
+
+void ApplyCameraAspectSettings()
+{
+	EnsureAspectViewExtensionRegistered();
+	const FMobileRenderCandidates& Candidates = GetMobileRenderCandidates();
+	ApplyMenuBorderSettings(Candidates);
+	for (const TWeakObjectPtr<UCameraComponent>& WeakCam : Candidates.Cameras)
+	{
+		UCameraComponent* Cam = WeakCam.Get();
+		if (!IsValid(Cam) || Cam->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+		{
+			continue;
+		}
+		const FObjectKey Key(Cam);
+		uint8* Original = CameraOriginalConstrainAspect.Find(Key);
+		if (!Original)
+		{
+			const uint8 Cur = Cam->bConstrainAspectRatio ? 1 : 0;
+			CameraOriginalConstrainAspect.Add(Key, Cur);
+			Original = CameraOriginalConstrainAspect.Find(Key);
+		}
+		const bool bDesired = Settings.bUnlockAspectRatio ? false : (*Original != 0);
+		if (bool(Cam->bConstrainAspectRatio) != bDesired)
+		{
+			Cam->bConstrainAspectRatio = bDesired;
+		#if UE_BUILD_SHIPPING
+			__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+				"MOBILE_CAMERA_ASPECT: cam=%s constrain=%d (orig=%d unlock=%d)",
+				TCHAR_TO_UTF8(*Cam->GetPathName()), bDesired ? 1 : 0, int32(*Original), Settings.bUnlockAspectRatio ? 1 : 0);
+		#else
+			UE_LOG(LogTemp, Display, TEXT("MOBILE_CAMERA_ASPECT: cam=%s constrain=%d (orig=%d unlock=%d)"),
+				*Cam->GetPathName(), bDesired ? 1 : 0, int32(*Original), Settings.bUnlockAspectRatio ? 1 : 0);
+		#endif
+		}
+	}
+	for (const TWeakObjectPtr<APlayerCameraManager>& WeakMgr : Candidates.Managers)
+	{
+		APlayerCameraManager* Mgr = WeakMgr.Get();
+		if (!IsValid(Mgr) || Mgr->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+		{
+			continue;
+		}
+		const FObjectKey Key(Mgr);
+		uint8* Original = ManagerOriginalConstrainAspect.Find(Key);
+		if (!Original)
+		{
+			const uint8 Cur = Mgr->bDefaultConstrainAspectRatio ? 1 : 0;
+			ManagerOriginalConstrainAspect.Add(Key, Cur);
+			Original = ManagerOriginalConstrainAspect.Find(Key);
+		}
+		const bool bDesired = Settings.bUnlockAspectRatio ? false : (*Original != 0);
+		if (bool(Mgr->bDefaultConstrainAspectRatio) != bDesired)
+		{
+			Mgr->bDefaultConstrainAspectRatio = bDesired;
+		}
+		if (Settings.bUnlockAspectRatio)
+		{
+			Mgr->ViewTarget.POV.bConstrainAspectRatio = false;
+			Mgr->PendingViewTarget.POV.bConstrainAspectRatio = false;
+			FMinimalViewInfo CachedPOV = Mgr->GetCameraCachePOV();
+			if (CachedPOV.bConstrainAspectRatio)
+			{
+				CachedPOV.bConstrainAspectRatio = false;
+				Mgr->SetCameraCachePOV(CachedPOV);
+			}
+		}
+	}
 }
 
 void ConsoleCommandThunk(UObject* Context, FFrame& Stack, RESULT_DECL)
@@ -917,6 +1204,9 @@ void EnforceSettings()
 		// and only enforce the hardware MSAA count + portal render target budget.
 		ApplyDisplayAndAA(false, false, true, false);
 	}
+	ApplyDisplayScaleFactor();
+	ApplyCutoutSetting();
+	ApplyCameraAspectSettings();
 }
 #endif
 }
@@ -1042,6 +1332,9 @@ void ApplyMobileGraphicsSettings(const FMobileGraphicsSettings& Requested)
 	Settings.DetailLevel = FMath::Clamp(Requested.DetailLevel, 0, 2);
 	Settings.Brightness = FMath::Clamp(Requested.Brightness, 0.50f, 2.00f);
 	Settings.bAutoExposure = Requested.bAutoExposure;
+	Settings.DisplayScaleMode = FMath::Clamp(Requested.DisplayScaleMode, 0, 3);
+	Settings.bExpandCutout = Requested.bExpandCutout;
+	Settings.bUnlockAspectRatio = Requested.bUnlockAspectRatio;
 #if PLATFORM_ANDROID
 	check(IsInGameThread());
 	UpdateSustained30();
@@ -1072,11 +1365,21 @@ void ApplyMobileGraphicsSettings(const FMobileGraphicsSettings& Requested)
 		{
 			SetIntScalability(TEXT("r.EyeAdaptationQuality"), Settings.bAutoExposure ? 2 : 0);
 		}
+		ApplyDisplayScaleFactor();
+		ApplyCutoutSetting();
+		ApplyCameraAspectSettings();
 	}
 	SyncBrightnessWithGameWorld(nullptr, true);
 	ApplyBrightnessSettings();
-	UE_LOG(LogTemp, Display, TEXT("MOBILE_GRAPHICS_APPLIED: preset=%d scene=%d%% portal=%d%% fps=%d aaMode=%d msaa=%dx shadow=%d viewDist=%d%% foliage=%d effects=%d detail=%d brightness=%.2f trackedPortalTargets=%d"),
-		Settings.QualityPreset, FMath::RoundToInt(Settings.RenderScale * 100), FMath::RoundToInt(Settings.PortalScale * 100),
+#if UE_BUILD_SHIPPING
+	__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+		"MOBILE_GRAPHICS_APPLIED: preset=%d dispMode=%d cutout=%d unlockAspect=%d scene=%d%% fps=%d",
+		Settings.QualityPreset, Settings.DisplayScaleMode, Settings.bExpandCutout ? 1 : 0,
+		Settings.bUnlockAspectRatio ? 1 : 0, FMath::RoundToInt(Settings.RenderScale * 100), Settings.TargetFPS);
+#endif
+	UE_LOG(LogTemp, Display, TEXT("MOBILE_GRAPHICS_APPLIED: preset=%d dispMode=%d cutout=%d unlockAspect=%d scene=%d%% portal=%d%% fps=%d aaMode=%d msaa=%dx shadow=%d viewDist=%d%% foliage=%d effects=%d detail=%d brightness=%.2f trackedPortalTargets=%d"),
+		Settings.QualityPreset, Settings.DisplayScaleMode, Settings.bExpandCutout ? 1 : 0, Settings.bUnlockAspectRatio ? 1 : 0,
+		FMath::RoundToInt(Settings.RenderScale * 100), FMath::RoundToInt(Settings.PortalScale * 100),
 		Settings.TargetFPS, Settings.AAMode, Settings.MobileMSAA,
 		Settings.ShadowLevel, FMath::RoundToInt(Settings.ViewDistanceScale * 100),
 		Settings.FoliageLevel, Settings.EffectsLevel, Settings.DetailLevel, Settings.Brightness, PortalTargets.Num());
@@ -1121,6 +1424,9 @@ void InitializeMobileGraphicsBudget()
 		GConfig->GetInt(Section, TEXT("DetailLevel"), Settings.DetailLevel, GGameUserSettingsIni);
 		GConfig->GetFloat(Section, TEXT("Brightness"), Settings.Brightness, GGameUserSettingsIni);
 		GConfig->GetBool(Section, TEXT("AutoExposure"), Settings.bAutoExposure, GGameUserSettingsIni);
+		GConfig->GetInt(Section, TEXT("DisplayScaleMode"), Settings.DisplayScaleMode, GGameUserSettingsIni);
+		GConfig->GetBool(Section, TEXT("ExpandCutout"), Settings.bExpandCutout, GGameUserSettingsIni);
+		GConfig->GetBool(Section, TEXT("UnlockAspectRatio"), Settings.bUnlockAspectRatio, GGameUserSettingsIni);
 	}
 	Settings.QualityPreset = FMath::Clamp(Settings.QualityPreset, 0, 4);
 	if (LoadedVersion < CurrentBudgetVersion)
@@ -1153,6 +1459,22 @@ void InitializeMobileGraphicsBudget()
 	OriginalCreate = CreateFunction->GetNativeFunc();
 	CreateFunction->SetNativeFunc(&CreateTargetThunk);
 	UE_LOG(LogTemp, Display, TEXT("MOBILE_PORTAL_BUDGET_READY: exact portal_C only; terminal/UI targets unchanged"));
+#if UE_BUILD_SHIPPING
+	__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+		"MOBILE_DISPLAY_INIT: loadedVer=%d preset=%d dispMode=%d cutout=%d unlockAspect=%d",
+		LoadedVersion, Settings.QualityPreset, Settings.DisplayScaleMode,
+		Settings.bExpandCutout ? 1 : 0, Settings.bUnlockAspectRatio ? 1 : 0);
+#endif
+#endif
+}
+
+void EnforceMobileCameraAspect()
+{
+#if PLATFORM_ANDROID
+	if (Settings.bUnlockAspectRatio)
+	{
+		ApplyCameraAspectSettings();
+	}
 #endif
 }
 
@@ -1397,6 +1719,27 @@ void TickMobileGraphicsBudget(UWorld* World)
 	ApplyBrightnessSettings(World);
 	ClampStreamingPoolNow();
 	RepairInvalidSavedFov(World);
+	ApplyCameraAspectSettings();
+	for (auto It = CameraOriginalConstrainAspect.CreateIterator(); It; ++It)
+	{
+		if (It.Key().ResolveObjectPtr() == nullptr) { It.RemoveCurrent(); }
+	}
+	for (auto It = ManagerOriginalConstrainAspect.CreateIterator(); It; ++It)
+	{
+		if (It.Key().ResolveObjectPtr() == nullptr) { It.RemoveCurrent(); }
+	}
+	for (auto It = InspectedMenuWidgets.CreateIterator(); It; ++It)
+	{
+		if (It->ResolveObjectPtr() == nullptr) { It.RemoveCurrent(); }
+	}
+	for (auto It = MenuBorderOriginalVisibility.CreateIterator(); It; ++It)
+	{
+		if (It.Key().ResolveObjectPtr() == nullptr) { It.RemoveCurrent(); }
+	}
+	for (auto It = LoggedViewExtTargets.CreateIterator(); It; ++It)
+	{
+		if (It->ResolveObjectPtr() == nullptr) { It.RemoveCurrent(); }
+	}
 	for (auto It = PortalTargets.CreateIterator(); It; ++It)
 	{
 		UTextureRenderTarget2D* Target = It.Value().Target.Get();
@@ -1426,8 +1769,51 @@ void ShutdownMobileGraphicsBudget()
 	ConsoleCommandFunction = nullptr;
 	OriginalConsoleCommand = nullptr;
 	PortalTargets.Empty();
+	CameraOriginalConstrainAspect.Empty();
+	ManagerOriginalConstrainAspect.Empty();
+	InspectedMenuWidgets.Empty();
+	CachedMenuBorderPanels.Empty();
+	MenuBorderOriginalVisibility.Empty();
+	LoggedViewExtTargets.Empty();
+	AspectViewExtension.Reset();
+	AppliedCutoutState = -1;
 #endif
 }
+
+#if PLATFORM_ANDROID
+extern "C" __attribute__((used, visibility("default"))) JNIEXPORT void JNICALL
+Java_com_epicgames_ue4_GameActivity_nativeVotvOnCutoutLayoutChanged(JNIEnv*, jobject, jint Width, jint Height)
+{
+	AsyncTask(ENamedThreads::GameThread, [W = int32(Width), H = int32(Height)]()
+	{
+		if (W < 320 || H < 240 || !GEngine || !GEngine->GameViewport || !FSlateApplication::IsInitialized())
+		{
+			return;
+		}
+		FAndroidWindow::EventManagerUpdateWindowDimensions(W, H);
+		const FPlatformRect Rect = FAndroidWindow::GetScreenRect();
+		const int32 ScreenW = FMath::Max(8, Rect.Right - Rect.Left);
+		const int32 ScreenH = FMath::Max(8, Rect.Bottom - Rect.Top);
+		TSharedPtr<SViewport> ViewportWidget = GEngine->GameViewport->GetGameViewportWidget();
+		TSharedPtr<SWindow> Window = ViewportWidget.IsValid()
+			? FSlateApplication::Get().FindWidgetWindow(ViewportWidget.ToSharedRef())
+			: nullptr;
+		TSharedPtr<FGenericWindow> NativeWindow = Window.IsValid() ? Window->GetNativeWindow() : nullptr;
+		if (NativeWindow.IsValid())
+		{
+			FSlateApplication::Get().OnSizeChanged(NativeWindow.ToSharedRef(), ScreenW, ScreenH, false);
+			FSlateApplication::Get().OnResizingWindow(NativeWindow.ToSharedRef());
+			FCoreDelegates::OnSafeFrameChangedEvent.Broadcast();
+		#if UE_BUILD_SHIPPING
+			__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+				"MOBILE_DISPLAY_CUTOUT_RESIZE: decor=%dx%d viewport=%dx%d", W, H, ScreenW, ScreenH);
+		#else
+			UE_LOG(LogTemp, Display, TEXT("MOBILE_DISPLAY_CUTOUT_RESIZE: decor=%dx%d viewport=%dx%d"), W, H, ScreenW, ScreenH);
+		#endif
+		}
+	});
+}
+#endif
 
 void InitializeMobileCookedMaterialQuality()
 {
