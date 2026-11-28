@@ -4,6 +4,8 @@ Unofficial **Voices of the Void** Android ARM64 port using **UE 4.27 / Desktop V
 
 **[Download v0.1.1-beta](https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta)** · **[Original game](https://mrdrnose.itch.io/votv)** · **[Disclaimer](DISCLAIMER.md)** · **[Release notes](RELEASE_NOTES.md)**
 
+Репозиторий публичный. Для всех **15 ассетов** v0.1.1-beta проверены размеры и SHA-256 GitHub API; APK дополнительно скачан без авторизации и проверен по хешу. Используйте прямую ссылку на тег: GitHub исключает prerelease из `/releases/latest`.
+
 > **BYOA — Bring Your Own Assets.** Оригинальный `VotV-WindowsNoEditor.pak` (~8,17 ГБ) здесь не распространяется. Получите ПК-версию у автора на [itch.io](https://mrdrnose.itch.io/votv). Это неофициальный проект; одобрение mrdrnose / EternityDev не заявляется. Патчи и перевод не дают права на чужой контент.
 
 ## Что входит
