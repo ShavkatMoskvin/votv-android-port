@@ -132,6 +132,10 @@ FLinearColor VotvSrgb(uint8 r, uint8 g, uint8 b, uint8 a = 255) {
     return FLinearColor::FromSRGBColor(FColor(r, g, b, a));
 }
 
+constexpr const TCHAR* kTelegramUrl = TEXT("https://t.me/votv_android_ru");
+constexpr const TCHAR* kBoostyUrl = TEXT("https://boosty.to/votv_android_port_ru");
+constexpr const TCHAR* kKofiUrl = TEXT("https://ko-fi.com/votvandroidru");
+
 // Official Multivoid / VotV palette (docs/votv-ui-style.md).
 struct PaletteBrushes {
     FSlateColorBrush ScrimBg{FLinearColor(0.0f, 0.0f, 0.0f, 0.72f)};
@@ -145,6 +149,8 @@ struct PaletteBrushes {
     FSlateColorBrush BlackBg{VotvSrgb(0x00, 0x00, 0x00)};
     FSlateColorBrush ActiveGreenBg{VotvSrgb(0x14, 0x36, 0x1C)};
     FSlateColorBrush AmberBg{VotvSrgb(0x3D, 0x26, 0x06)};
+    FSlateColorBrush TgBg{VotvSrgb(0x10, 0x26, 0x36)};
+    FSlateColorBrush SupportBg{VotvSrgb(0x2B, 0x20, 0x0C)};
 
     FSlateColorBrush BorderGrey{VotvSrgb(0x64, 0x64, 0x64)};
     FSlateColorBrush BorderOrange{VotvSrgb(0xFF, 0x7C, 0x00)};
@@ -152,6 +158,8 @@ struct PaletteBrushes {
     FSlateColorBrush BorderAmber{VotvSrgb(0xFF, 0xBC, 0x00)};
     FSlateColorBrush BorderRed{VotvSrgb(0xFF, 0x00, 0x00)};
     FSlateColorBrush BorderDim{VotvSrgb(0x42, 0x42, 0x42)};
+    FSlateColorBrush BorderTg{VotvSrgb(0x4E, 0xB8, 0xF0)};
+    FSlateColorBrush BorderSupport{VotvSrgb(0xFF, 0xCC, 0x66)};
 };
 
 PaletteBrushes* GetBrushes() {
@@ -228,14 +236,18 @@ std::vector<SaveSlotOption> ScanHostSaveOptions(uint64_t* outRev = nullptr) {
 struct State {
     bool initialized = false;
     bool open = false;
+    bool supportOpen = false;
     int activeTab = 0;  // 0=Browser, 1=Direct, 2=Host, 3=Session, 4=Settings
     HostCallbacks cb{};
 
     TWeakObjectPtr<UGameViewportClient> viewport;
     TSharedPtr<SOverlay> rootOverlay;
     TSharedPtr<SWidget> backdropWidget;
+    TSharedPtr<SWidget> supportBackdropWidget;
     TSharedPtr<SWidget> badgeWidget;
+    TSharedPtr<SWidget> tgBadgeWidget;
     TSharedPtr<SWidget> panelWidget;
+    TSharedPtr<SWidget> supportModalWidget;
     TSharedPtr<SWidget> statusBannerWidget;
     TSharedPtr<SWidget> noticeModalWidget;
 
@@ -297,15 +309,20 @@ struct State {
     TWeakObjectPtr<UUserWidget> hookedMainMenu;
     TWeakObjectPtr<UButton> mainMpBtn;
     bool lastMainMpBtnRussian = true;
+    TWeakObjectPtr<UButton> mainSupportBtn;
+    bool lastMainSupportBtnRussian = true;
     TWeakObjectPtr<UUserWidget> hookedPauseMenu;
     TWeakObjectPtr<UButton> pauseMpBtn;
     bool lastPauseMpBtnRussian = true;
+    TWeakObjectPtr<UButton> pauseSupportBtn;
+    bool lastPauseSupportBtnRussian = true;
     TWeakObjectPtr<UUserWidget> hookedVerMenu;
     TWeakObjectPtr<UTextBlock> mainVerTxt;
     std::string lastVerLine;
     bool lastVerOutdated = false;
     TStrongObjectPtr<UVotVMobileSettingsHook> mainMenuHook;
     TStrongObjectPtr<UVotVMobileSettingsHook> pauseMenuHook;
+    TStrongObjectPtr<UVotVMobileSettingsHook> supportMenuHook;
 };
 
 State g_ui;
@@ -317,6 +334,7 @@ void RebuildSaveOptions(bool rescanDisk);
 void RebuildRosterAndChat(bool forceRoster, bool forceChat = false);
 void RebuildExtrasTab(bool rescanSkins);
 void RebuildOverlayTree();
+bool IsMainOrPauseRootVisible();
 
 const FSlateColor kColWhite{VotvSrgb(0xFF, 0xFF, 0xFF)};
 const FSlateColor kColOrange{VotvSrgb(0xFF, 0x7C, 0x00)};
@@ -325,6 +343,8 @@ const FSlateColor kColYellow{VotvSrgb(0xFF, 0xFF, 0x00)};
 const FSlateColor kColDim{VotvSrgb(0xA5, 0xA5, 0xA5)};
 const FSlateColor kColOwn{VotvSrgb(0x9E, 0xEA, 0xB3)};
 const FSlateColor kColBad{VotvSrgb(0xFF, 0x00, 0x00)};
+const FSlateColor kColTg{VotvSrgb(0x6C, 0xCC, 0xFF)};
+const FSlateColor kColSupport{VotvSrgb(0xFF, 0xCC, 0x66)};
 
 FSlateFontInfo VotvFont(int32 Size, bool bBold = false) {
     if (g_ui.votvFontObject.IsValid()) {
@@ -387,12 +407,16 @@ void SaveLastDirectAddr(const std::string& addr) {
 
 bool HitTestPoint(float ScreenX, float ScreenY) {
     if (!g_ui.initialized || !g_ui.rootOverlay.IsValid()) return false;
-    if (g_ui.open) {
+    if (g_ui.open || g_ui.supportOpen) {
         return true;
     }
     const FVector2D Pos(ScreenX, ScreenY);
     if (!VotVMobileInputGuard::IsSettingsOrLayoutUiOpen() &&
         g_ui.badgeWidget.IsValid() && g_ui.badgeWidget->GetCachedGeometry().IsUnderLocation(Pos)) {
+        return true;
+    }
+    if (!VotVMobileInputGuard::IsSettingsOrLayoutUiOpen() && IsMainOrPauseRootVisible() &&
+        g_ui.tgBadgeWidget.IsValid() && g_ui.tgBadgeWidget->GetCachedGeometry().IsUnderLocation(Pos)) {
         return true;
     }
     if (coop::join_progress::Active() && g_ui.statusBannerWidget.IsValid() &&
@@ -410,7 +434,9 @@ bool HitTestPoint(float ScreenX, float ScreenY) {
         return Btn->GetCachedGeometry().IsUnderLocation(Pos);
     };
     if (IsInjectedBtnUnder(g_ui.hookedMainMenu, g_ui.mainMpBtn) ||
-        IsInjectedBtnUnder(g_ui.hookedPauseMenu, g_ui.pauseMpBtn)) {
+        IsInjectedBtnUnder(g_ui.hookedMainMenu, g_ui.mainSupportBtn) ||
+        IsInjectedBtnUnder(g_ui.hookedPauseMenu, g_ui.pauseMpBtn) ||
+        IsInjectedBtnUnder(g_ui.hookedPauseMenu, g_ui.pauseSupportBtn)) {
         return true;
     }
     return false;
@@ -1770,8 +1796,169 @@ void BuildOverlayTree() {
             ]
         ];
 
+    g_ui.tgBadgeWidget = SNew(SBorder)
+        .BorderImage(&B->BorderTg)
+        .Padding(FMargin(2.f))
+        [
+            SNew(SBorder)
+            .BorderImage(&B->TgBg)
+            [
+                SNew(SButton)
+                .ButtonStyle(&FCoreStyle::Get().GetWidgetStyle<FButtonStyle>("NoBorder"))
+                .ContentPadding(FMargin(10.f, 5.f))
+                .OnClicked_Lambda([]() {
+                    UE_LOGI("coop_touch_ui: top Telegram pill clicked");
+                    VotVMobileLinks::OpenExternalUrl(kTelegramUrl);
+                    return FReply::Handled();
+                })
+                [
+                    SNew(STextBlock)
+                    .Font(VotvFont(13, true))
+                    .ColorAndOpacity(kColTg)
+                    .Text(U8Text("TELEGRAM"))
+                ]
+            ]
+        ];
+
     g_ui.backdropWidget = SNew(SBorder)
         .BorderImage(&B->ScrimBg);
+
+    g_ui.supportBackdropWidget = SNew(SButton)
+        .ButtonStyle(&FCoreStyle::Get().GetWidgetStyle<FButtonStyle>("NoBorder"))
+        .ContentPadding(FMargin(0.f))
+        .OnClicked_Lambda([]() {
+            g_ui.supportOpen = false;
+            return FReply::Handled();
+        })
+        [
+            SNew(SBorder)
+            .BorderImage(&B->ScrimBg)
+        ];
+
+    auto MakeDynamicSupportBtn = [B](TFunction<FText()> textFn, const FSlateBrush* borderBrush,
+                                     const FSlateBrush* fillBrush, const FSlateColor& textColor,
+                                     TFunction<FReply()> onClick) -> TSharedRef<SWidget> {
+        return FramedBox(
+            borderBrush, fillBrush, FMargin(0.f),
+            SNew(SButton)
+            .ButtonStyle(&FCoreStyle::Get().GetWidgetStyle<FButtonStyle>("NoBorder"))
+            .ContentPadding(FMargin(18.f, 11.f))
+            .OnClicked_Lambda([onClick]() { return onClick(); })
+            [
+                SNew(STextBlock)
+                .Text_Lambda([textFn]() { return textFn(); })
+                .Font(VotvFont(17, true))
+                .ColorAndOpacity(textColor)
+                .Justification(ETextJustify::Center)
+                .ShadowOffset(FVector2D(1.5f, 1.5f))
+                .ShadowColorAndOpacity(FLinearColor(0.f, 0.f, 0.f, 0.85f))
+            ]
+        );
+    };
+
+    g_ui.supportModalWidget = SNew(SBox)
+        .MinDesiredWidth(520.f)
+        .MaxDesiredWidth(640.f)
+        [
+            FramedBox(
+                &B->BorderSupport, &B->PanelBg, FMargin(0.f),
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight()
+                [
+                    SNew(SBorder)
+                    .BorderImage(&B->HeaderBg)
+                    .Padding(FMargin(18.f, 12.f))
+                    [
+                        SNew(SHorizontalBox)
+                        + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                        [
+                            SNew(STextBlock)
+                            .Font(VotvFont(20, true))
+                            .ColorAndOpacity(kColSupport)
+                            .Text_Lambda([]() {
+                                return U8Text(CoopU8(u8"ПОДДЕРЖАТЬ ПОРТ", "SUPPORT THE PORT"));
+                            })
+                        ]
+                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                        [
+                            MakeVotvBtn("X", &B->BorderGrey, &B->RowBg, kColWhite, []() {
+                                g_ui.supportOpen = false;
+                                return FReply::Handled();
+                            }, 46.f, 16, FMargin(10.f, 5.f))
+                        ]
+                    ]
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(18.f, 14.f, 18.f, 12.f))
+                [
+                    SNew(STextBlock)
+                    .Font(VotvFont(15, false))
+                    .ColorAndOpacity(kColWhite)
+                    .AutoWrapText(true)
+                    .Text_Lambda([]() {
+                        return U8Text(CoopU8(
+                            u8"Android-порт и русский перевод Voices of the Void полностью бесплатны.\n"
+                            u8"Если проект нравится — подписывайтесь на Telegram-канал обновлений "
+                            u8"или добровольно поддержите разработку.\n\n"
+                            u8"Оригинальная игра принадлежит mrdrnose / EternityDev (BYOA).",
+                            "This Android port and RU localization of Voices of the Void are completely free.\n"
+                            "If you enjoy the project, join the Telegram channel for updates "
+                            "or voluntarily support development.\n\n"
+                            "Voices of the Void belongs to mrdrnose / EternityDev (BYOA)."));
+                    })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(18.f, 4.f, 18.f, 8.f))
+                [
+                    MakeDynamicSupportBtn(
+                        []() { return U8Text(CoopU8(u8"Boosty (РФ / карты)", "Boosty (RU / Cards)")); },
+                        &B->BorderOrange, &B->AmberBg, kColOrange, []() {
+                            UE_LOGI("coop_touch_ui: support modal -> Boosty clicked");
+                            VotVMobileLinks::OpenExternalUrl(kBoostyUrl);
+                            return FReply::Handled();
+                        })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(18.f, 4.f, 18.f, 8.f))
+                [
+                    MakeDynamicSupportBtn(
+                        []() { return U8Text(CoopU8(u8"Ko-fi (Global / зарубежные карты)", "Ko-fi (Global)")); },
+                        &B->BorderSupport, &B->SupportBg, kColSupport, []() {
+                            UE_LOGI("coop_touch_ui: support modal -> Ko-fi clicked");
+                            VotVMobileLinks::OpenExternalUrl(kKofiUrl);
+                            return FReply::Handled();
+                        })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(18.f, 4.f, 18.f, 12.f))
+                [
+                    MakeDynamicSupportBtn(
+                        []() { return U8Text(CoopU8(u8"Telegram-канал (@votv_android_ru)", "Telegram Channel (@votv_android_ru)")); },
+                        &B->BorderTg, &B->TgBg, kColTg, []() {
+                            UE_LOGI("coop_touch_ui: support modal -> Telegram clicked");
+                            VotVMobileLinks::OpenExternalUrl(kTelegramUrl);
+                            return FReply::Handled();
+                        })
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(FMargin(18.f, 0.f, 18.f, 14.f))
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0.f, 0.f, 12.f, 0.f)
+                    [
+                        SNew(STextBlock)
+                        .Font(VotvFont(12, false))
+                        .ColorAndOpacity(kColDim)
+                        .AutoWrapText(true)
+                        .Text(U8Text("t.me/votv_android_ru  |  boosty.to/votv_android_port_ru  |  ko-fi.com/votvandroidru"))
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        MakeDynamicSupportBtn(
+                            []() { return U8Text(CoopU8(u8"Закрыть", "Close")); },
+                            &B->BorderGrey, &B->RowBg, kColWhite, []() {
+                                g_ui.supportOpen = false;
+                                return FReply::Handled();
+                            })
+                    ]
+                ]
+            )
+        ];
 
     g_ui.panelWidget = BuildMainPanel();
 
@@ -1856,7 +2043,7 @@ void BuildOverlayTree() {
 
     ui::coop_touch_hud::Callbacks hudCb;
     hudCb.GetFont = []() { return VotvFont(14, false); };
-    hudCb.IsPanelOpen = []() { return g_ui.open; };
+    hudCb.IsPanelOpen = []() { return g_ui.open || g_ui.supportOpen; };
     hudCb.IsSessionRunning = []() { return IsRunningSafe(); };
 
     g_ui.rootOverlay = SNew(SOverlay)
@@ -1880,7 +2067,7 @@ void BuildOverlayTree() {
                 g_ui.backdropWidget.ToSharedRef()
             ]
         ]
-        // Quick-access top tab (positioned cleanly between stamina and hotbar; hidden when Settings or Layout Editor is open)
+        // Quick-access top tabs (Multiplayer + menu-only Telegram pill; hidden in Settings/Layout Editor)
         + SOverlay::Slot()
         .HAlign(HAlign_Left)
         .VAlign(VAlign_Top)
@@ -1888,13 +2075,28 @@ void BuildOverlayTree() {
         [
             SNew(SBox)
             .Visibility_Lambda([]() {
-                if (g_ui.open || VotVMobileInputGuard::IsSettingsOrLayoutUiOpen()) {
+                if (g_ui.open || g_ui.supportOpen || VotVMobileInputGuard::IsSettingsOrLayoutUiOpen()) {
                     return EVisibility::Collapsed;
                 }
                 return EVisibility::Visible;
             })
             [
-                g_ui.badgeWidget.ToSharedRef()
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                [
+                    g_ui.badgeWidget.ToSharedRef()
+                ]
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(8.f, 0.f, 0.f, 0.f))
+                [
+                    SNew(SBox)
+                    .Visibility_Lambda([]() {
+                        return IsMainOrPauseRootVisible()
+                            ? EVisibility::Visible : EVisibility::Collapsed;
+                    })
+                    [
+                        g_ui.tgBadgeWidget.ToSharedRef()
+                    ]
+                ]
             ]
         ]
         // Main phone-sized VotV Multiplayer Screen (auto-scales smoothly at high HudScale)
@@ -1920,6 +2122,45 @@ void BuildOverlayTree() {
                 })
                 [
                     g_ui.panelWidget.ToSharedRef()
+                ]
+            ]
+        ]
+        // Dim scrim behind optional Support Port modal
+        + SOverlay::Slot()
+        .HAlign(HAlign_Fill)
+        .VAlign(VAlign_Fill)
+        [
+            SNew(SBox)
+            .Visibility_Lambda([]() {
+                return g_ui.supportOpen ? EVisibility::Visible : EVisibility::Collapsed;
+            })
+            [
+                g_ui.supportBackdropWidget.ToSharedRef()
+            ]
+        ]
+        // Centered Support Port modal (Boosty / Ko-fi / Telegram)
+        + SOverlay::Slot()
+        .HAlign(HAlign_Center)
+        .VAlign(VAlign_Center)
+        .Padding(FMargin(18.f, 12.f, 18.f, 12.f))
+        [
+            SNew(SBox)
+            .Visibility_Lambda([]() {
+                return g_ui.supportOpen ? EVisibility::Visible : EVisibility::Collapsed;
+            })
+            [
+                SNew(SDPIScaler)
+                .DPIScale_Lambda([]() -> float {
+                    if (!g_ui.rootOverlay.IsValid()) return 1.0f;
+                    const FVector2D sz = g_ui.rootOverlay->GetCachedGeometry().GetLocalSize();
+                    if (sz.X <= 10.f || sz.Y <= 10.f) return 1.0f;
+                    float scale = 1.0f;
+                    if (sz.Y < 500.f) scale = FMath::Min(scale, sz.Y / 500.f);
+                    if (sz.X < 700.f) scale = FMath::Min(scale, sz.X / 700.f);
+                    return FMath::Clamp(scale, 0.55f, 1.0f);
+                })
+                [
+                    g_ui.supportModalWidget.ToSharedRef()
                 ]
             ]
         ]
@@ -2017,8 +2258,11 @@ void RebuildOverlayTree() {
     g_ui.viewport.Reset();
     g_ui.rootOverlay.Reset();
     g_ui.backdropWidget.Reset();
+    g_ui.supportBackdropWidget.Reset();
     g_ui.badgeWidget.Reset();
+    g_ui.tgBadgeWidget.Reset();
     g_ui.panelWidget.Reset();
+    g_ui.supportModalWidget.Reset();
     g_ui.statusBannerWidget.Reset();
     g_ui.noticeModalWidget.Reset();
     g_ui.masterTabsRow.Reset();
@@ -2047,6 +2291,24 @@ UObject* ReadObjectProp(UObject* Owner, const TCHAR* PropName) {
         return Prop->GetObjectPropertyValue_InContainer(Owner);
     }
     return nullptr;
+}
+
+bool IsMenuRootVisible(UUserWidget* Menu) {
+    if (!IsValid(Menu) || Menu->IsPendingKillOrUnreachable()) return false;
+    if (!Menu->IsInViewport() || !Menu->IsVisible()) return false;
+    if (UWidgetSwitcher* Switcher = Cast<UWidgetSwitcher>(ReadObjectProp(Menu, TEXT("switcher_widgets")))) {
+        if (Switcher->GetActiveWidgetIndex() != 0) return false;
+    }
+    return true;
+}
+
+bool IsMainOrPauseRootVisible() {
+    if (IsMenuRootVisible(g_ui.hookedMainMenu.Get())) return true;
+    UUserWidget* PauseMenu = g_ui.hookedPauseMenu.Get();
+    if (!IsValid(PauseMenu)) {
+        PauseMenu = Cast<UUserWidget>(reinterpret_cast<UObject*>(coop::multiplayer_menu::PauseMenu()));
+    }
+    return IsMenuRootVisible(PauseMenu);
 }
 
 bool ReadBoolProp(UObject* Owner, const TCHAR* PropName, bool DefaultVal = false) {
@@ -2200,6 +2462,87 @@ UButton* InjectMultiplayerButtonAbove(UUserWidget* Menu, UButton* RefBtn, const 
     return MpBtn;
 }
 
+UButton* InjectMenuButtonBeforeLastVisible(UUserWidget* Menu, UButton* RefBtn, const char* LabelUtf8,
+                                           UVotVMobileSettingsHook* HookObj, const FLinearColor& TextColor,
+                                           UButton* PreferredBottomAnchor = nullptr) {
+    if (!Menu || !RefBtn || !HookObj) return nullptr;
+    UVerticalBox* VBox = Cast<UVerticalBox>(RefBtn->GetParent());
+    if (!VBox) return nullptr;
+
+    int32 TargetIdx = -1;
+    if (PreferredBottomAnchor && PreferredBottomAnchor->GetParent() == VBox) {
+        const ESlateVisibility Vis = PreferredBottomAnchor->GetVisibility();
+        if (Vis != ESlateVisibility::Collapsed && Vis != ESlateVisibility::Hidden) {
+            TargetIdx = VBox->GetChildIndex(PreferredBottomAnchor);
+        }
+    }
+    if (TargetIdx < 0) {
+        for (int32 i = VBox->GetChildrenCount() - 1; i >= 0; --i) {
+            if (UButton* CandBtn = Cast<UButton>(VBox->GetChildAt(i))) {
+                const ESlateVisibility Vis = CandBtn->GetVisibility();
+                if (Vis != ESlateVisibility::Collapsed && Vis != ESlateVisibility::Hidden) {
+                    TargetIdx = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (TargetIdx < 0) return nullptr;
+
+    UButton* Btn = NewObject<UButton>(VBox);
+    UTextBlock* Txt = Btn ? NewObject<UTextBlock>(Btn) : nullptr;
+    if (!Btn || !Txt) return nullptr;
+
+    Btn->SetStyle(RefBtn->WidgetStyle);
+    Btn->SetColorAndOpacity(RefBtn->ColorAndOpacity);
+    Btn->SetBackgroundColor(RefBtn->BackgroundColor);
+    Btn->SetClickMethod(EButtonClickMethod::DownAndUp);
+    Btn->SetTouchMethod(EButtonTouchMethod::DownAndUp);
+    Btn->SetVisibility(ESlateVisibility::Visible);
+
+    UTextBlock* RefTxt = FindFirstTextBlock(RefBtn);
+    if (RefTxt) {
+        Txt->SetFont(RefTxt->Font);
+        Txt->SetColorAndOpacity(FSlateColor(TextColor));
+        Txt->SetShadowOffset(RefTxt->ShadowOffset);
+        Txt->SetShadowColorAndOpacity(RefTxt->ShadowColorAndOpacity);
+        Txt->SetJustification(GetTextJustify(RefTxt));
+    } else {
+        Txt->SetFont(VotvFont(18, false));
+        Txt->SetColorAndOpacity(FSlateColor(TextColor));
+        Txt->SetShadowOffset(FVector2D(2.f, 2.f));
+        Txt->SetShadowColorAndOpacity(FLinearColor::Black);
+        Txt->SetJustification(ETextJustify::Left);
+    }
+    Txt->SetText(U8Text(LabelUtf8));
+
+    Btn->SetContent(Txt);
+    if (UButtonSlot* BS = Cast<UButtonSlot>(Txt->Slot)) {
+        if (UButtonSlot* RefBS = RefTxt ? Cast<UButtonSlot>(RefTxt->Slot) : nullptr) {
+            BS->SetPadding(RefBS->Padding);
+            BS->SetHorizontalAlignment(RefBS->HorizontalAlignment);
+            BS->SetVerticalAlignment(RefBS->VerticalAlignment);
+        } else {
+            BS->SetPadding(FMargin(0.f));
+            BS->SetHorizontalAlignment(HAlign_Fill);
+            BS->SetVerticalAlignment(VAlign_Center);
+        }
+    }
+
+    Btn->OnClicked.RemoveDynamic(HookObj, &UVotVMobileSettingsHook::HandleClicked);
+    Btn->OnClicked.AddDynamic(HookObj, &UVotVMobileSettingsHook::HandleClicked);
+
+    VBoxChildSnapshot TemplateLayout;
+    if (UVerticalBoxSlot* RS = Cast<UVerticalBoxSlot>(RefBtn->Slot)) {
+        TemplateLayout.Padding = RS->Padding;
+        TemplateLayout.HAlign = RS->HorizontalAlignment;
+        TemplateLayout.VAlign = RS->VerticalAlignment;
+        TemplateLayout.Size = RS->Size;
+    }
+    InsertWidgetInVBox(VBox, Btn, TargetIdx, TemplateLayout);
+    return Btn;
+}
+
 void AttachMenuWidget(UUserWidget* Menu) {
     if (!IsValid(Menu) || Menu->IsPendingKillOrUnreachable() || !Menu->IsInViewport()) return;
     if (!Menu->GetClass()->GetName().StartsWith(TEXT("ui_menu"))) return;
@@ -2212,8 +2555,9 @@ void AttachMenuWidget(UUserWidget* Menu) {
 
     const bool bIsRu = IsCoopRussian();
     if (!bIsPause) {
+        UButton* BtnStart = Cast<UButton>(ReadObjectProp(Menu, TEXT("button_start")));
         if (g_ui.hookedMainMenu.Get() != Menu || !g_ui.mainMpBtn.IsValid() || !g_ui.mainMpBtn->GetParent()) {
-            if (UButton* BtnStart = Cast<UButton>(ReadObjectProp(Menu, TEXT("button_start")))) {
+            if (BtnStart) {
                 if (UButton* Created = InjectMultiplayerButtonAbove(
                         Menu, BtnStart, CoopU8(u8"Мультиплеер", "Multiplayer"), g_ui.mainMenuHook.Get())) {
                     g_ui.hookedMainMenu = Menu;
@@ -2227,6 +2571,23 @@ void AttachMenuWidget(UUserWidget* Menu) {
                 MpTxt->SetText(U8Text(CoopU8(u8"Мультиплеер", "Multiplayer")));
             }
             g_ui.lastMainMpBtnRussian = bIsRu;
+        }
+
+        if (Menu->IsVisible() && BtnStart && g_ui.supportMenuHook.IsValid() &&
+            (g_ui.hookedMainMenu.Get() != Menu || !g_ui.mainSupportBtn.IsValid() || !g_ui.mainSupportBtn->GetParent())) {
+            if (UButton* Created = InjectMenuButtonBeforeLastVisible(
+                    Menu, BtnStart, CoopU8(u8"Поддержать порт", "Support Port"),
+                    g_ui.supportMenuHook.Get(), VotvSrgb(0xFF, 0xCC, 0x66))) {
+                g_ui.hookedMainMenu = Menu;
+                g_ui.mainSupportBtn = Created;
+                g_ui.lastMainSupportBtnRussian = bIsRu;
+                UE_LOGI("coop_touch_ui: injected 'Support Port' UButton into MainMenu=%p", Menu);
+            }
+        } else if (g_ui.mainSupportBtn.IsValid() && g_ui.lastMainSupportBtnRussian != bIsRu) {
+            if (UTextBlock* SupTxt = FindFirstTextBlock(g_ui.mainSupportBtn.Get())) {
+                SupTxt->SetText(U8Text(CoopU8(u8"Поддержать порт", "Support Port")));
+            }
+            g_ui.lastMainSupportBtnRussian = bIsRu;
         }
 
         if (TxtVer && (g_ui.hookedVerMenu.Get() != Menu || !g_ui.mainVerTxt.IsValid() || !g_ui.mainVerTxt->GetParent())) {
@@ -2274,22 +2635,23 @@ void AttachMenuWidget(UUserWidget* Menu) {
             }
         }
     } else {
-        if (g_ui.hookedPauseMenu.Get() != Menu || !g_ui.pauseMpBtn.IsValid() || !g_ui.pauseMpBtn->GetParent()) {
-            const TCHAR* AnchorNames[] = {
-                TEXT("button_Save"),
-                TEXT("button_settings"),
-                TEXT("button_Menu"),
-                TEXT("button_resume")
-            };
-            UButton* AnchorBtn = nullptr;
-            for (const TCHAR* Name : AnchorNames) {
-                if (UButton* Cand = Cast<UButton>(ReadObjectProp(Menu, Name))) {
-                    if (Cast<UVerticalBox>(Cand->GetParent())) {
-                        AnchorBtn = Cand;
-                        break;
-                    }
+        const TCHAR* AnchorNames[] = {
+            TEXT("button_Save"),
+            TEXT("button_settings"),
+            TEXT("button_Menu"),
+            TEXT("button_resume")
+        };
+        UButton* AnchorBtn = nullptr;
+        for (const TCHAR* Name : AnchorNames) {
+            if (UButton* Cand = Cast<UButton>(ReadObjectProp(Menu, Name))) {
+                if (Cast<UVerticalBox>(Cand->GetParent())) {
+                    AnchorBtn = Cand;
+                    break;
                 }
             }
+        }
+
+        if (g_ui.hookedPauseMenu.Get() != Menu || !g_ui.pauseMpBtn.IsValid() || !g_ui.pauseMpBtn->GetParent()) {
             if (AnchorBtn) {
                 if (UButton* Created = InjectMultiplayerButtonAbove(
                         Menu, AnchorBtn, CoopU8(u8"Мультиплеер", "Multiplayer"), g_ui.pauseMenuHook.Get())) {
@@ -2304,6 +2666,26 @@ void AttachMenuWidget(UUserWidget* Menu) {
                 MpTxt->SetText(U8Text(CoopU8(u8"Мультиплеер", "Multiplayer")));
             }
             g_ui.lastPauseMpBtnRussian = bIsRu;
+        }
+
+        if (AnchorBtn && g_ui.supportMenuHook.IsValid() &&
+            (g_ui.hookedPauseMenu.Get() != Menu || !g_ui.pauseSupportBtn.IsValid() || !g_ui.pauseSupportBtn->GetParent())) {
+            UButton* BtnMenu = Cast<UButton>(ReadObjectProp(Menu, TEXT("button_Menu")));
+            if (BtnMenu || Menu->IsVisible()) {
+                if (UButton* Created = InjectMenuButtonBeforeLastVisible(
+                        Menu, AnchorBtn, CoopU8(u8"Поддержать порт", "Support Port"),
+                        g_ui.supportMenuHook.Get(), VotvSrgb(0xFF, 0xCC, 0x66), BtnMenu)) {
+                    g_ui.hookedPauseMenu = Menu;
+                    g_ui.pauseSupportBtn = Created;
+                    g_ui.lastPauseSupportBtnRussian = bIsRu;
+                    UE_LOGI("coop_touch_ui: injected 'Support Port' UButton into PauseMenu=%p", Menu);
+                }
+            }
+        } else if (g_ui.pauseSupportBtn.IsValid() && g_ui.lastPauseSupportBtnRussian != bIsRu) {
+            if (UTextBlock* SupTxt = FindFirstTextBlock(g_ui.pauseSupportBtn.Get())) {
+                SupTxt->SetText(U8Text(CoopU8(u8"Поддержать порт", "Support Port")));
+            }
+            g_ui.lastPauseSupportBtnRussian = bIsRu;
         }
     }
 }
@@ -2341,6 +2723,15 @@ void PollMenuWidgets(uint64_t nowMs) {
                 UE_LOGI("coop_touch_ui: PauseMenu 'Мультиплеер' clicked (running=%d -> tab=%d)",
                         IsRunningSafe() ? 1 : 0, g_ui.activeTab);
                 SetOpen(true);
+            };
+        }
+        if (!g_ui.supportMenuHook.IsValid()) {
+            g_ui.supportMenuHook.Reset(NewObject<UVotVMobileSettingsHook>(GetTransientPackage()));
+            g_ui.supportMenuHook->OnClickedCallback = []() {
+                if (!g_ui.initialized) return;
+                UE_LOGI("coop_touch_ui: Menu 'Поддержать порт' clicked");
+                g_ui.open = false;
+                g_ui.supportOpen = true;
             };
         }
 
@@ -2474,6 +2865,7 @@ void Shutdown() {
     VotVMobileInputGuard::SetCoopPauseMenuCloseFn(nullptr);
     coop::chat_feed::SetChatOpen(false);
     g_ui.open = false;
+    g_ui.supportOpen = false;
 #if UE_BUILD_SHIPPING
     g_ui.prevFrameSec = 0.0;
     g_ui.emaFps = 0.0;
@@ -2497,24 +2889,30 @@ void Shutdown() {
     }
     g_ui.mainMenuHook.Reset();
     g_ui.pauseMenuHook.Reset();
+    g_ui.supportMenuHook.Reset();
     g_ui.hookedMainMenu.Reset();
     g_ui.mainMpBtn.Reset();
+    g_ui.mainSupportBtn.Reset();
     g_ui.hookedPauseMenu.Reset();
     g_ui.pauseMpBtn.Reset();
+    g_ui.pauseSupportBtn.Reset();
     g_ui.hookedVerMenu.Reset();
     g_ui.mainVerTxt.Reset();
     g_ui.votvFontObject.Reset();
     g_ui.viewport.Reset();
     g_ui.rootOverlay.Reset();
     g_ui.backdropWidget.Reset();
+    g_ui.supportBackdropWidget.Reset();
     g_ui.badgeWidget.Reset();
+    g_ui.tgBadgeWidget.Reset();
     g_ui.panelWidget.Reset();
+    g_ui.supportModalWidget.Reset();
     g_ui.statusBannerWidget.Reset();
     g_ui.noticeModalWidget.Reset();
     g_ui.initialized = false;
 }
 
-bool IsOpen() { return g_ui.open; }
+bool IsOpen() { return g_ui.open || g_ui.supportOpen; }
 
 bool IsPauseMenuOpen() {
     UUserWidget* Menu = g_ui.hookedPauseMenu.Get();
@@ -2526,6 +2924,11 @@ bool IsPauseMenuOpen() {
 
 bool TryClosePauseMenu() {
     if (!ue_wrap::game_thread::IsGameThread()) return false;
+    if (g_ui.supportOpen) {
+        g_ui.supportOpen = false;
+        UE_LOGI("coop_touch_ui: TryClosePauseMenu closed Support Port modal");
+        return true;
+    }
     UUserWidget* Menu = g_ui.hookedPauseMenu.Get();
     if (!IsValid(Menu)) {
         Menu = Cast<UUserWidget>(reinterpret_cast<UObject*>(coop::multiplayer_menu::PauseMenu()));
@@ -2608,6 +3011,11 @@ bool TryClosePauseMenu() {
 
 void SetOpen(bool open) {
     g_ui.open = open;
+    if (open) {
+        g_ui.supportOpen = false;
+    } else {
+        g_ui.supportOpen = false;
+    }
     coop::chat_feed::SetChatOpen(open && g_ui.activeTab == 3 && IsRunningSafe());
     if (!open) {
         if (FSlateApplication::IsInitialized()) {

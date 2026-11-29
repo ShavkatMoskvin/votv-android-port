@@ -55,6 +55,9 @@ public class VotVPhoneSetupActivity extends Activity {
     private static final String DEFAULT_RELEASE_URL =
         "https://github.com/ShavkatMoskvin/votv-android-port/releases/download/v0.1.0-beta/";
     private static final String ITCH_URL = "https://mrdrnose.itch.io/votv";
+    private static final String TELEGRAM_URL = "https://t.me/votv_android_ru";
+    private static final String BOOSTY_URL = "https://boosty.to/votv_android_port_ru";
+    private static final String KOFI_URL = "https://ko-fi.com/votvandroidru";
     private static final String BASE_PAK = "VotV-WindowsNoEditor.pak";
 
     private static final class PakSpec {
@@ -100,6 +103,7 @@ public class VotVPhoneSetupActivity extends Activity {
     private TextView statusCardView;
     private TextView spaceView;
     private TextView guideView;
+    private TextView supportHintView;
     private TextView progressLabelView;
     private ProgressBar progressBar;
     private EditText urlInput;
@@ -108,6 +112,9 @@ public class VotVPhoneSetupActivity extends Activity {
     private Button pickFolderButton;
     private Button downloadPatchesButton;
     private Button openItchButton;
+    private Button openTgButton;
+    private Button openBoostyButton;
+    private Button openKofiButton;
     private Button cancelButton;
     private Button launchButton;
     private Button forceLaunchButton;
@@ -361,11 +368,49 @@ public class VotVPhoneSetupActivity extends Activity {
         openItchButton = makeBtn("", 0xFF262A2E, 0xFF525A61, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(ITCH_URL));
-                startActivity(i);
+                openExternalUrl(ITCH_URL);
             }
         });
         right.addView(openItchButton, btnLp);
+
+        supportHintView = new TextView(this);
+        supportHintView.setTextColor(0xFF93B3AC);
+        supportHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shLp.bottomMargin = dp(4);
+        right.addView(supportHintView, shLp);
+
+        LinearLayout linksRow = new LinearLayout(this);
+        linksRow.setOrientation(LinearLayout.HORIZONTAL);
+        openTgButton = makeBtn("Telegram", 0xFF132D3B, 0xFF3E94C4, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openExternalUrl(TELEGRAM_URL);
+            }
+        });
+        LinearLayout.LayoutParams tgLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tgLp.rightMargin = dp(5);
+        linksRow.addView(openTgButton, tgLp);
+
+        openBoostyButton = makeBtn("Boosty", 0xFF382616, 0xFFB87634, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openExternalUrl(BOOSTY_URL);
+            }
+        });
+        LinearLayout.LayoutParams boLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        boLp.rightMargin = dp(5);
+        linksRow.addView(openBoostyButton, boLp);
+
+        openKofiButton = makeBtn("Ko-fi", 0xFF2A2334, 0xFF7B63A6, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openExternalUrl(KOFI_URL);
+            }
+        });
+        linksRow.addView(openKofiButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        right.addView(linksRow, btnLp);
 
         progressLabelView = new TextView(this);
         progressLabelView.setTextColor(0xFFEBD397);
@@ -439,6 +484,13 @@ public class VotVPhoneSetupActivity extends Activity {
             "Открыть оригинал игры (mrdrnose.itch.io/votv)",
             "Open original PC game page (mrdrnose.itch.io/votv)"
         ));
+        supportHintView.setText(t(
+            "Обновления порта и добровольная поддержка (игра бесплатна):",
+            "Port updates & voluntary support (free port, BYOA):"
+        ));
+        openTgButton.setText(t("Telegram", "Telegram"));
+        openBoostyButton.setText(t("Boosty", "Boosty"));
+        openKofiButton.setText(t("Ko-fi", "Ko-fi"));
         cancelButton.setText(t("Отмена", "Cancel"));
         launchButton.setText(t("Запустить игру", "Launch Game"));
         forceLaunchButton.setText(t("Запустить как есть", "Force Launch"));
@@ -513,6 +565,14 @@ public class VotVPhoneSetupActivity extends Activity {
                 progressLabelView.setText(msg);
             }
         });
+    }
+
+    private void openExternalUrl(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addCategory(Intent.CATEGORY_BROWSABLE);
+            startActivity(i);
+        } catch (Throwable ignored) {}
     }
 
     private void openFilesPicker() {

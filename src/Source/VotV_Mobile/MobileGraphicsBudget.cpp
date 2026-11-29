@@ -20,6 +20,7 @@
 #include "GameFramework/GameModeBase.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformFramePacer.h"
+#include "HAL/PlatformProcess.h"
 #include "Kismet/KismetRenderingLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "GameFramework/PlayerController.h"
@@ -1860,4 +1861,53 @@ bool IsMobileSettingsPanelVisible()
 #else
 	return false;
 #endif
+}
+
+namespace VotVMobileLinks
+{
+void OpenExternalUrl(const TCHAR* Url)
+{
+	if (!Url || !*Url)
+	{
+		return;
+	}
+#if PLATFORM_ANDROID
+	bool bLaunched = false;
+	JNIEnv* Env = AndroidJavaEnv::GetJavaEnv(true);
+	jobject Activity = AndroidJavaEnv::GetGameActivityThis();
+	if (Env && Activity)
+	{
+		jclass ActivityClass = Env->GetObjectClass(Activity);
+		if (ActivityClass)
+		{
+			jmethodID Method = Env->GetMethodID(ActivityClass, "votvOpenExternalUrl", "(Ljava/lang/String;)V");
+			Env->DeleteLocalRef(ActivityClass);
+			if (Method)
+			{
+				FTCHARToUTF8 Utf8Url(Url);
+				jstring JUrl = Env->NewStringUTF(Utf8Url.Get());
+				if (JUrl)
+				{
+					Env->CallVoidMethod(Activity, Method, JUrl);
+					Env->DeleteLocalRef(JUrl);
+					if (Env->ExceptionCheck())
+					{
+						Env->ExceptionClear();
+					}
+					else
+					{
+						bLaunched = true;
+					}
+				}
+			}
+		}
+	}
+	if (!bLaunched)
+	{
+		FPlatformProcess::LaunchURL(Url, nullptr, nullptr);
+	}
+#else
+	FPlatformProcess::LaunchURL(Url, nullptr, nullptr);
+#endif
+}
 }

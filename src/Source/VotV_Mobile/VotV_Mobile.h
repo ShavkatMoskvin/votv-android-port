@@ -40,3 +40,9 @@ namespace VotVMobileRenderGuard
 	/** Check whether a material or its resolved fallback base has a compiled mobile shader map. */
 	bool HasValidMobileShaderMap(const UMaterialInterface* Mat);
 }
+
+namespace VotVMobileLinks
+{
+	/** Open an external https URL safely on Android (via GameActivity JNI) or desktop fallback. */
+	void OpenExternalUrl(const TCHAR* Url);
+}
