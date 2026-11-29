@@ -2,7 +2,7 @@
 
 Unofficial **Voices of the Void** Android ARM64 port using **UE 4.27 / Desktop Vulkan SM5**, with Russian `Game.locres` localization for Android and PC. **Beta; requires your own original PC assets.** Original game: **mrdrnose / EternityDev**.
 
-**[Download v0.1.1-beta](https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta)** · **[Original game](https://mrdrnose.itch.io/votv)** · **[Disclaimer](DISCLAIMER.md)** · **[Release notes](RELEASE_NOTES.md)**
+**[Download v0.1.1-beta](https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta)** · **[Original game](https://mrdrnose.itch.io/votv)** · **[Telegram-канал](https://t.me/votv_android_ru)** · **[Disclaimer](DISCLAIMER.md)** · **[Release notes](RELEASE_NOTES.md)**
 
 Репозиторий публичный. Для всех **15 ассетов** v0.1.1-beta проверены размеры и SHA-256 GitHub API; APK дополнительно скачан без авторизации и проверен по хешу. Используйте прямую ссылку на тег: GitHub исключает prerelease из `/releases/latest`.
 
@@ -70,4 +70,4 @@ f377c39838dd9de487c432e2452a5fe44a940f24813e722fba4ee0670e2ad60f
 
 Баги: [GitHub Issues](https://github.com/ShavkatMoskvin/votv-android-port/issues). Укажите модель, Android, GPU/драйвер, версию оригинала, хеш APK, карту, разрешение, действия и лог без личных данных. Не прикладывайте оригинальный PAK, сохранения, пароли или ключи.
 
-Проверенных активных ссылок Boosty / Ko-fi и публичного Telegram-канала пока нет. После активации ссылки появятся здесь. Поддержка проекта будет **добровольными донатами на труд по портированию, оптимизации и локализации**. Игра, APK и контент mrdrnose не продаются; доступ к релизу не зависит от доната.
+Обновления: [Telegram-канал](https://t.me/votv_android_ru). Проверенных активных ссылок Boosty / Ko-fi пока нет. После подтверждения ссылки появятся здесь. Поддержка проекта будет **добровольными донатами на труд по портированию, оптимизации и локализации**. Игра, APK и контент mrdrnose не продаются; доступ к релизу не зависит от доната.
