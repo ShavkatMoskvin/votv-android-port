@@ -22,6 +22,8 @@ public class VotV_Mobile : ModuleRules
         // Runtime mobile settings and scene diagnostics share Engine/UMG; no new runtime module.
         PrivateDependencyModuleNames.Add("Json");
         PrivateDependencyModuleNames.Add("Landscape");
+        PrivateDependencyModuleNames.Add("PhysicsCore");
+        PrivateDependencyModuleNames.Add("PakFile");
         PrivateDependencyModuleNames.AddRange(new string[] { "AudioAnalyzer", "AudioSynesthesia", "AudioSynesthesiaCore" });
         if (Target.Platform == UnrealTargetPlatform.Android)
         {

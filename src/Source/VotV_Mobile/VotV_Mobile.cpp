@@ -1,11 +1,13 @@
 #include "VotV_Mobile.h"
 #if PLATFORM_ANDROID
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <jni.h>
 #include <android/log.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #include "MobileTouchInput.h"
@@ -93,8 +95,12 @@
 #include "AudioDeviceManager.h"
 #include "AudioThread.h"
 #include "ActiveSound.h"
+#include "Components/AudioComponent.h"
 #include "Sound/SoundWave.h"
+#include "PhysicalMaterials/PhysicalMaterial.h"
+#include "PhysicsEngine/BodyInstance.h"
 #include "PhysicsEngine/PhysicsAsset.h"
+#include "IPlatformFilePak.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVotVMobile, Log, All);
 
@@ -110,6 +116,214 @@ namespace
 		const TCHAR* VisibilityTexture; int32 VisibilityChannel;
 	};
 #include "GeneratedLandscapeWeights.inl"
+#include "GeneratedPhysMaterials.inl"
+#include "GeneratedSkyFixPak.inl"
+
+	static bool InstallEmbeddedSkyFixPakAtBoot(const FString& ExternalRoot, FString* OutPakPath = nullptr)
+	{
+		if (ExternalRoot.IsEmpty())
+		{
+			return false;
+		}
+		const FString PaksDir = FPaths::Combine(ExternalRoot, TEXT("UE4Game/VotV/VotV/Content/Paks"));
+		const FTCHARToUTF8 PaksDirUtf8(*PaksDir);
+		struct stat DirSt{};
+		if (stat(PaksDirUtf8.Get(), &DirSt) != 0 || !S_ISDIR(DirSt.st_mode))
+		{
+			return false;
+		}
+		const FString PakPath = FPaths::Combine(PaksDir, TEXT("VotV-Fix_13_P.pak"));
+		if (OutPakPath)
+		{
+			*OutPakPath = PakPath;
+		}
+		const FTCHARToUTF8 PakPathUtf8(*PakPath);
+		struct stat FileSt{};
+		if (stat(PakPathUtf8.Get(), &FileSt) == 0 && static_cast<size_t>(FileSt.st_size) == sizeof(GVotVSkyFixPakBytes))
+		{
+			FILE* Existing = fopen(PakPathUtf8.Get(), "rb");
+			if (Existing)
+			{
+				TArray<uint8> ExistingBytes;
+				ExistingBytes.SetNumUninitialized(sizeof(GVotVSkyFixPakBytes));
+				const size_t ReadCount = fread(ExistingBytes.GetData(), 1, sizeof(GVotVSkyFixPakBytes), Existing);
+				fclose(Existing);
+				if (ReadCount == sizeof(GVotVSkyFixPakBytes) &&
+					FMemory::Memcmp(ExistingBytes.GetData(), GVotVSkyFixPakBytes, sizeof(GVotVSkyFixPakBytes)) == 0)
+				{
+					return true;
+				}
+			}
+		}
+		const FString TmpPath = PakPath + TEXT(".tmp");
+		const FTCHARToUTF8 TmpPathUtf8(*TmpPath);
+		FILE* Out = fopen(TmpPathUtf8.Get(), "wb");
+		if (!Out)
+		{
+			__android_log_print(ANDROID_LOG_WARN, "VotVBoot", "Failed to open %s for writing (errno=%d)", TmpPathUtf8.Get(), errno);
+			return false;
+		}
+		const size_t Written = fwrite(GVotVSkyFixPakBytes, 1, sizeof(GVotVSkyFixPakBytes), Out);
+		const int CloseRc = fclose(Out);
+		if (Written != sizeof(GVotVSkyFixPakBytes) || CloseRc != 0)
+		{
+			unlink(TmpPathUtf8.Get());
+			__android_log_print(ANDROID_LOG_WARN, "VotVBoot", "Incomplete write for %s (%zu/%zu)", PakPathUtf8.Get(), Written, sizeof(GVotVSkyFixPakBytes));
+			return false;
+		}
+		if (rename(TmpPathUtf8.Get(), PakPathUtf8.Get()) != 0)
+		{
+			unlink(TmpPathUtf8.Get());
+			__android_log_print(ANDROID_LOG_WARN, "VotVBoot", "Failed to rename %s -> %s (errno=%d)", TmpPathUtf8.Get(), PakPathUtf8.Get(), errno);
+			return false;
+		}
+		__android_log_print(ANDROID_LOG_INFO, "VotVBoot", "Installed embedded VotV-Fix_13_P.pak (%zu bytes) -> %s",
+			sizeof(GVotVSkyFixPakBytes), PakPathUtf8.Get());
+		return true;
+	}
+
+	static TMap<FName, UPhysicalMaterial*> GRestoredPhysMaterialByPackage;
+	static TArray<UPhysicalMaterial*> GRootedOriginalPhysMaterials;
+	static bool GOriginalPhysMaterialsInitialized = false;
+
+	static void InitializeOriginalPhysMaterials()
+	{
+		if (GOriginalPhysMaterialsInitialized || GExitPurge || !UObjectInitialized())
+		{
+			return;
+		}
+		GOriginalPhysMaterialsInitialized = true;
+		TMap<FName, UPhysicalMaterial*> LoadedPhysByPath;
+		GRestoredPhysMaterialByPackage.Reserve(UE_ARRAY_COUNT(GVotVOriginalPhysMaterials));
+		for (const FVotVPhysMaterialEntry& Entry : GVotVOriginalPhysMaterials)
+		{
+			const FName PhysPathName(Entry.PhysMaterialObjectPath);
+			UPhysicalMaterial* PhysMat = nullptr;
+			if (UPhysicalMaterial** Cached = LoadedPhysByPath.Find(PhysPathName))
+			{
+				PhysMat = *Cached;
+			}
+			else
+			{
+				PhysMat = LoadObject<UPhysicalMaterial>(nullptr, Entry.PhysMaterialObjectPath);
+				LoadedPhysByPath.Add(PhysPathName, PhysMat);
+				if (IsValid(PhysMat))
+				{
+					PhysMat->AddToRoot();
+					GRootedOriginalPhysMaterials.Add(PhysMat);
+				}
+			}
+			if (IsValid(PhysMat))
+			{
+				GRestoredPhysMaterialByPackage.Add(FName(Entry.MaterialPackage), PhysMat);
+			}
+		}
+		UE_LOG(LogVotVMobile, Display, TEXT("MOBILE_PHYSMAT_INIT: mapped=%d uniquePhys=%d"),
+			GRestoredPhysMaterialByPackage.Num(), GRootedOriginalPhysMaterials.Num());
+	}
+
+	static void ShutdownOriginalPhysMaterials()
+	{
+		for (UPhysicalMaterial* PhysMat : GRootedOriginalPhysMaterials)
+		{
+			if (IsValid(PhysMat))
+			{
+				PhysMat->RemoveFromRoot();
+			}
+		}
+		GRootedOriginalPhysMaterials.Empty();
+		GRestoredPhysMaterialByPackage.Empty();
+		GOriginalPhysMaterialsInitialized = false;
+	}
+
+	static bool RestoreSingleMaterialPhysMaterial(UObject* Asset)
+	{
+		if (!GOriginalPhysMaterialsInitialized || !IsValid(Asset))
+		{
+			return false;
+		}
+		UMaterial* Mat = Cast<UMaterial>(Asset);
+		UMaterialInstance* MI = Mat ? nullptr : Cast<UMaterialInstance>(Asset);
+		if (!Mat && !MI)
+		{
+			return false;
+		}
+		if ((Mat && Mat->PhysMaterial != nullptr) || (MI && MI->PhysMaterial != nullptr))
+		{
+			return false;
+		}
+		UPackage* Pkg = Asset->GetOutermost();
+		if (!Pkg)
+		{
+			return false;
+		}
+		if (UPhysicalMaterial** Found = GRestoredPhysMaterialByPackage.Find(Pkg->GetFName()))
+		{
+			UPhysicalMaterial* PhysMat = *Found;
+			if (IsValid(PhysMat))
+			{
+				if (Mat)
+				{
+					Mat->PhysMaterial = PhysMat;
+				}
+				else
+				{
+					MI->PhysMaterial = PhysMat;
+				}
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static void RestoreLoadedPhysMaterials(UWorld* World, const TCHAR* Reason)
+	{
+		if (GExitPurge || !UObjectInitialized())
+		{
+			return;
+		}
+		if (!GOriginalPhysMaterialsInitialized)
+		{
+			InitializeOriginalPhysMaterials();
+		}
+		int32 RestoredMats = 0;
+		for (TObjectIterator<UMaterialInterface> It; It; ++It)
+		{
+			if (RestoreSingleMaterialPhysMaterial(*It))
+			{
+				++RestoredMats;
+			}
+		}
+		int32 UpdatedBodies = 0;
+		if (RestoredMats > 0)
+		{
+			for (TObjectIterator<UPrimitiveComponent> It; It; ++It)
+			{
+				UPrimitiveComponent* Prim = *It;
+				if (!IsValid(Prim) || !Prim->IsPhysicsStateCreated())
+				{
+					continue;
+				}
+				if (IsValid(World) && Prim->GetWorld() != World)
+				{
+					continue;
+				}
+				if (FBodyInstance* BI = Prim->GetBodyInstance())
+				{
+					if (BI->IsValidBodyInstance())
+					{
+						BI->UpdatePhysicalMaterials();
+						++UpdatedBodies;
+					}
+				}
+			}
+		}
+		if (RestoredMats > 0)
+		{
+			UE_LOG(LogVotVMobile, Display, TEXT("MOBILE_PHYSMAT_RESTORE: reason=%s restoredMats=%d updatedBodies=%d"),
+				Reason ? Reason : TEXT("unknown"), RestoredMats, UpdatedBodies);
+		}
+	}
 
 	static int32 ApplyOriginalLandscapeWeights(ULandscapeComponent* Component, UMaterialInstanceDynamic* Material)
 	{
@@ -860,6 +1074,16 @@ namespace
 		};
 
 		TSharedRef<FAudioTrimTaskState, ESPMode::ThreadSafe> State = MakeShared<FAudioTrimTaskState, ESPMode::ThreadSafe>();
+		TSet<const USoundBase*> ActiveComponentSounds;
+		for (TObjectIterator<UAudioComponent> CompIt; CompIt; ++CompIt)
+		{
+			const UAudioComponent* AudioComp = *CompIt;
+			if (IsValid(AudioComp) && AudioComp->Sound && AudioComp->IsPlaying())
+			{
+				ActiveComponentSounds.Add(AudioComp->Sound);
+			}
+		}
+
 		constexpr EObjectFlags SkipFlags = RF_ClassDefaultObject | RF_ArchetypeObject | RF_NeedLoad | RF_NeedPostLoad | RF_BeginDestroyed | RF_FinishDestroyed;
 		for (TObjectIterator<USoundWave> It; It; ++It)
 		{
@@ -868,15 +1092,22 @@ namespace
 			{
 				continue;
 			}
-			if (Wave->bProcedural || Wave->bIsSourceBus || Wave->DecompressionType == DTYPE_Streaming || Wave->IsStreaming(nullptr))
+			// Never strip looping, virtualized, or realtime-decoded compressed waves (e.g. pool/river/ambience loops):
+			// FreeResources(true) calls StopSoundsUsingResource() which permanently kills virtualized ambient AudioComponents
+			// and releases single-use inline compressed OGG payloads while saving negligible RAM.
+			if (Wave->bProcedural || Wave->bIsSourceBus || Wave->bLooping ||
+				Wave->VirtualizationMode != EVirtualizationMode::Disabled ||
+				Wave->DecompressionType == DTYPE_Streaming || Wave->DecompressionType == DTYPE_RealTime ||
+				Wave->IsStreaming(nullptr))
 			{
 				continue;
 			}
-			if (Wave->AudioDecompressor != nullptr)
+			if (Wave->AudioDecompressor != nullptr || ActiveComponentSounds.Contains(Wave))
 			{
 				continue;
 			}
-			if (Wave->RawPCMData != nullptr || Wave->ResourceData != nullptr)
+			// Only trim large uncompressed PCM buffers (>= 128 KiB), never tiny compressed ResourceData.
+			if (Wave->RawPCMData != nullptr && Wave->RawPCMDataSize >= 128 * 1024)
 			{
 				State->Candidates.Add(Wave);
 			}
@@ -899,6 +1130,10 @@ namespace
 					for (const FActiveSound* ActiveSound : Device->GetActiveSounds())
 					{
 						if (!ActiveSound) { continue; }
+						if (const USoundWave* DirectWave = Cast<USoundWave>(ActiveSound->GetSound()))
+						{
+							PlayingWaves.Add(DirectWave);
+						}
 						for (const TPair<UPTRINT, FWaveInstance*>& Pair : ActiveSound->GetWaveInstances())
 						{
 							if (Pair.Value && Pair.Value->WaveData)
@@ -920,12 +1155,17 @@ namespace
 					}
 					USoundWave* Wave = Candidate.Get();
 					if (!Wave || PlayingWaves.Contains(Wave) || Wave->AudioDecompressor != nullptr ||
-						(!Wave->RawPCMData && !Wave->ResourceData))
+						Wave->bLooping || Wave->VirtualizationMode != EVirtualizationMode::Disabled ||
+						Wave->DecompressionType == DTYPE_RealTime ||
+						!Wave->RawPCMData || Wave->RawPCMDataSize < 128 * 1024)
 					{
 						continue;
 					}
-					const int64 ApproxBytes = int64(Wave->RawPCMDataSize > 0 ? Wave->RawPCMDataSize : 0) + int64(Wave->ResourceSize > 0 ? Wave->ResourceSize : 0);
-					Wave->FreeResources(true);
+					const int64 ApproxBytes = int64(Wave->RawPCMDataSize);
+					ADM->FreeResource(Wave);
+					FMemory::Free(Wave->RawPCMData);
+					Wave->RawPCMData = nullptr;
+					Wave->RawPCMDataSize = 0;
 					State->FreedBytes += ApproxBytes;
 					++State->FreedCount;
 				}
@@ -1245,6 +1485,32 @@ public:
 	virtual void StartupModule() override
 	{
 #if PLATFORM_ANDROID
+		extern FString GExternalFilePath;
+		{
+			FString SkyFixPakPath;
+			if (InstallEmbeddedSkyFixPakAtBoot(GExternalFilePath, &SkyFixPakPath) && !SkyFixPakPath.IsEmpty())
+			{
+				if (FPakPlatformFile* PakPlatform = static_cast<FPakPlatformFile*>(FPlatformFileManager::Get().FindPlatformFile(TEXT("PakFile"))))
+				{
+					TArray<FString> MountedPaks;
+					PakPlatform->GetMountedPakFilenames(MountedPaks);
+					bool bAlreadyMounted = false;
+					for (const FString& Mounted : MountedPaks)
+					{
+						if (Mounted.EndsWith(TEXT("VotV-Fix_13_P.pak"), ESearchCase::IgnoreCase))
+						{
+							bAlreadyMounted = true;
+							break;
+						}
+					}
+					if (!bAlreadyMounted)
+					{
+						const bool bMounted = PakPlatform->Mount(*SkyFixPakPath, 500);
+						UE_LOG(LogVotVMobile, Display, TEXT("MOBILE_SKYFIX_PAK_MOUNT: path=%s mounted=%d"), *SkyFixPakPath, bMounted ? 1 : 0);
+					}
+				}
+			}
+		}
 		// The reused Windows pak has no Engine/Config/Android/AndroidEngine.ini.
 		// Restore UE 4.27's actual Android backend names before Engine initializes audio.
 		if (GConfig)
@@ -1257,7 +1523,15 @@ public:
 			GConfig->SetString(TEXT("Audio"), TEXT("AudioMixerModuleName"), TEXT("AudioMixerAndroid"), GEngineIni);
 			GConfig->SetBool(TEXT("Audio"), TEXT("UseAudioMixer"), true, GEngineIni);
 			GConfig->SetBool(TEXT("Audio"), TEXT("DisableAutomaticPrecache"), true, GEngineIni);
-			UE_LOG(LogVotVMobile, Display, TEXT("ANDROID_AUDIO_CONFIG: device='%s' mixer='%s' -> AndroidAudio/AudioMixerAndroid (DisableAutomaticPrecache=1)"),
+			// Match Windows headroom (-3 dB instead of Android default -6 dB) and raise channel cap
+			// so dense maps like tutorial3 (95 active audio components) do not starve water/impact audio.
+			GConfig->SetFloat(TEXT("Audio"), TEXT("PlatformHeadroomDB"), -3.0f, GEngineIni);
+			GConfig->SetInt(TEXT("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings"), TEXT("AudioMaxChannels"), 64, GEngineIni);
+			if (IConsoleVariable* AudioChannelsVar = IConsoleManager::Get().FindConsoleVariable(TEXT("au.SetAudioChannelCount")))
+			{
+				AudioChannelsVar->Set(64, ECVF_SetByCode);
+			}
+			UE_LOG(LogVotVMobile, Display, TEXT("ANDROID_AUDIO_CONFIG: device='%s' mixer='%s' -> AndroidAudio/AudioMixerAndroid (DisableAutomaticPrecache=1, Headroom=-3dB, MaxChannels=64)"),
 				*PreviousDevice, *PreviousMixer);
 		}
 		InitializeMobileCookedMaterialQuality();
@@ -1332,6 +1606,9 @@ public:
 		FWorldDelegates::LevelAddedToWorld.Remove(LevelAddedHandle);
 		FCoreUObjectDelegates::PostLoadMapWithWorld.Remove(PostLoadMapHandle);
 		FCoreUObjectDelegates::PreLoadMap.Remove(PreLoadMapHandle);
+#if PLATFORM_ANDROID
+		ShutdownOriginalPhysMaterials();
+#endif
 		FWorldDelegates::OnWorldTickStart.Remove(WorldTickStartHandle);
 		FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates.Remove(WorldPreEndOfFrameHandle);
 		FCoreDelegates::ApplicationWillEnterBackgroundDelegate.Remove(WillEnterBackgroundHandle);
@@ -1425,6 +1702,8 @@ private:
 		}
 		LogMobileMemorySnapshot(TEXT("PostEngineInit"));
 #if PLATFORM_ANDROID
+		InitializeOriginalPhysMaterials();
+		RestoreLoadedPhysMaterials(nullptr, TEXT("PostEngineInit"));
 		FPlatformMisc::SetMemoryWarningHandler(&OnAndroidMemoryWarning);
 		bInstalledMemoryWarningHandler = true;
 		if (FSlateApplication::IsInitialized() && !TouchInput.IsValid())
@@ -1506,6 +1785,7 @@ private:
 		UE_LOG(LogVotVMobile, Display, TEXT("MOBILE_MAP_MEMORY: loaded=%s usedMB=%llu availableMB=%llu"),
 			*GetPathNameSafe(LoadedWorld), Stats.UsedPhysical / (1024 * 1024), Stats.AvailablePhysical / (1024 * 1024));
 #if PLATFORM_ANDROID
+		RestoreLoadedPhysMaterials(LoadedWorld, TEXT("PostLoadMap"));
 		EnsureAndroidAssetFolder(LoadedWorld, true);
 #endif
 		bRescanLoadedTextures = true;
@@ -1971,6 +2251,9 @@ private:
 		}
 
 		RunAssetCompatibilitySweep(Reason);
+#if PLATFORM_ANDROID
+		RestoreLoadedPhysMaterials(nullptr, Reason);
+#endif
 		LastAssetSweepObjectCount = GUObjectArray.GetObjectArrayNum();
 		LastAssetSweepSeconds = FPlatformTime::Seconds();
 
@@ -2954,6 +3237,7 @@ Java_com_epicgames_ue4_GameActivity_nativeVotvForceExternalFilePathBase(JNIEnv*,
 	if (!GExternalFilePath.IsEmpty())
 	{
 		GFilePathBase = GExternalFilePath;
+		InstallEmbeddedSkyFixPakAtBoot(GExternalFilePath);
 		__android_log_print(
 			ANDROID_LOG_INFO,
 			"VotVBoot",
