@@ -7,7 +7,9 @@
 #include "RHI.h"
 
 #if PLATFORM_ANDROID
+#include "HAL/IConsoleManager.h"
 #include "HAL/ThreadSafeCounter.h"
+#include "Misc/DelayedAutoRegister.h"
 #include <android/log.h>
 
 #ifndef VK_USE_PLATFORM_ANDROID_KHR
@@ -47,6 +49,7 @@ namespace VulkanDynamicAPI
 	extern VULKANRHI_API PFN_vkDestroyImage vkDestroyImage;
 	extern VULKANRHI_API PFN_vkGetSwapchainImagesKHR vkGetSwapchainImagesKHR;
 	extern VULKANRHI_API PFN_vkDestroySwapchainKHR vkDestroySwapchainKHR;
+	extern VULKANRHI_API PFN_vkAcquireNextImageKHR vkAcquireNextImageKHR;
 }
 
 namespace
@@ -75,9 +78,36 @@ PFN_vkCreateImage GOrigCreateImage = nullptr;
 PFN_vkDestroyImage GOrigDestroyImage = nullptr;
 PFN_vkGetSwapchainImagesKHR GOrigGetSwapchainImagesKHR = nullptr;
 PFN_vkDestroySwapchainKHR GOrigDestroySwapchainKHR = nullptr;
+PFN_vkAcquireNextImageKHR GOrigAcquireNextImageKHR = nullptr;
 FThreadSafeCounter GNullImageBarrierCalls;
 FThreadSafeCounter GEndedCmdBarrierSkips;
 FThreadSafeCounter GDeadImageBarrierSkips;
+FThreadSafeCounter GSurfaceLostMappedCount;
+
+// UE 4.27 Android BaseDeviceProfiles.ini forces r.Vulkan.DelayAcquireBackBuffer=2 (LazyAcquire),
+// which leaves FVulkanBackBuffer::Surface.Image == VK_NULL_HANDLE after swapchain recreation on
+// pause/resume/screen-recorder overlay -> SIGSEGV 0x130 in Adreno vkCreateFramebuffer.
+// Setting 1 (DelayAcquire) with ECVF_SetByCode at TaskGraphSystemReady (before DeviceProfile CVars
+// and RHIInit) overrides BaseDeviceProfiles.ini cleanly even in Shipping builds without touching PAKs.
+static FDelayedAutoRegisterHelper GForceVulkanDelayAcquire1(
+	EDelayedRegisterRunPhase::TaskGraphSystemReady,
+	[]()
+	{
+		IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Vulkan.DelayAcquireBackBuffer"));
+		if (Var)
+		{
+			const int32 Before = Var->GetInt();
+			Var->Set(1, ECVF_SetByCode);
+			const int32 After = Var->GetInt();
+			__android_log_print(ANDROID_LOG_INFO, "VotVVulkan",
+				"MOBILE_VULKAN_DELAY_ACQUIRE_FORCED: before=%d after=%d", Before, After);
+		}
+		else
+		{
+			__android_log_write(ANDROID_LOG_WARN, "VotVVulkan",
+				"MOBILE_VULKAN_DELAY_ACQUIRE_FORCED: cvar_not_found_at_TaskGraphSystemReady");
+		}
+	});
 TSet<uint64> GEndedCmdBuffers;
 TSet<uint64> GDeadImages;
 TMap<uint64, TArray<uint64>> GSwapchainImages;
@@ -189,6 +219,28 @@ void VKAPI_CALL Hook_vkDestroySwapchainKHR(
 		}
 	}
 	GOrigDestroySwapchainKHR(Device, Swapchain, Allocator);
+}
+
+VkResult VKAPI_CALL Hook_vkAcquireNextImageKHR(
+	VkDevice Device, VkSwapchainKHR Swapchain, uint64_t Timeout,
+	VkSemaphore Semaphore, VkFence Fence, uint32_t* ImageIndex)
+{
+	const VkResult Res = GOrigAcquireNextImageKHR(Device, Swapchain, Timeout, Semaphore, Fence, ImageIndex);
+	// UE 4.27 FVulkanViewport::TryAcquireImageIndex() checks (NewImageIndex != -1),
+	// which treats EStatus::SurfaceLost (-2) as a valid array index in DelayAcquire mode!
+	// Mapping VK_ERROR_SURFACE_LOST_KHR -> VK_ERROR_OUT_OF_DATE_KHR routes cleanly through
+	// bFailedToDelayAcquireBackbuffer -> RecreateSwapchain(WindowHandle) (which recreates both Surface & SwapChain).
+	if (Res == VK_ERROR_SURFACE_LOST_KHR)
+	{
+		const int32 Count = GSurfaceLostMappedCount.Increment();
+		if (Count <= 16)
+		{
+			__android_log_print(ANDROID_LOG_WARN, "VotVVulkan",
+				"MOBILE_VULKAN_SURFACE_LOST_MAPPED_TO_OUT_OF_DATE: call=%d", Count);
+		}
+		return VK_ERROR_OUT_OF_DATE_KHR;
+	}
+	return Res;
 }
 
 VKAPI_ATTR void VKAPI_CALL Hook_vkCmdPipelineBarrier(
@@ -1503,6 +1555,12 @@ void InstallMobileVulkanPsoDiag()
 		}
 		__android_log_write(ANDROID_LOG_INFO, "VotVVulkan", "MOBILE_VULKAN_NULL_IMAGE_GUARD_INSTALLED");
 	}
+	if (VulkanDynamicAPI::vkAcquireNextImageKHR)
+	{
+		GOrigAcquireNextImageKHR = VulkanDynamicAPI::vkAcquireNextImageKHR;
+		VulkanDynamicAPI::vkAcquireNextImageKHR = &Hook_vkAcquireNextImageKHR;
+		__android_log_write(ANDROID_LOG_INFO, "VotVVulkan", "MOBILE_VULKAN_SWAPCHAIN_ACQUIRE_GUARD_INSTALLED");
+	}
 	GVulkanDiagInstalled = true;
 
 	UE_LOG(LogTemp, Display, TEXT("MOBILE_VULKAN_PSO_DIAG_INSTALLED: hooked VulkanDynamicAPI (featureLevel=%d)"), int32(GMaxRHIFeatureLevel));
@@ -1555,6 +1613,10 @@ void ShutdownMobileVulkanPsoDiag()
 	if (VulkanDynamicAPI::vkDestroySwapchainKHR == &Hook_vkDestroySwapchainKHR)
 	{
 		VulkanDynamicAPI::vkDestroySwapchainKHR = GOrigDestroySwapchainKHR;
+	}
+	if (VulkanDynamicAPI::vkAcquireNextImageKHR == &Hook_vkAcquireNextImageKHR)
+	{
+		VulkanDynamicAPI::vkAcquireNextImageKHR = GOrigAcquireNextImageKHR;
 	}
 	if (VulkanDynamicAPI::vkCreateRenderPass == &Hook_vkCreateRenderPass)
 	{

@@ -138,7 +138,18 @@ public class VotVPhoneSetupActivity extends Activity {
         }
         File target = new File(root, "UE4CommandLine.txt");
         if (target.exists() && target.length() > 32) {
-            return true;
+            FileInputStream checkIn = null;
+            try {
+                byte[] existing = new byte[(int) Math.min(target.length(), 16384L)];
+                checkIn = new FileInputStream(target);
+                int read = checkIn.read(existing);
+                if (read > 0 && new String(existing, 0, read, "UTF-8").contains("r.Vulkan.DelayAcquireBackBuffer=1")) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                try { if (checkIn != null) checkIn.close(); } catch (IOException ignored) {}
+            }
         }
         InputStream in = null;
         FileOutputStream out = null;
