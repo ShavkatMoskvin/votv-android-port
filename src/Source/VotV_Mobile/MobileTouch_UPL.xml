@@ -23,8 +23,6 @@
                     incorrectly reports SRC_VulkanAvailable=false while Forward fallback (-opengl) already suppresses
                     Vulkan via the command line without conflicting with AndroidManifest metadata. -->
         </loopElements>
-        <addAttribute tag="application" name="android:appCategory" value="game"/>
-        <addAttribute tag="application" name="android:isGame" value="true"/>
         <addPermission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
         <addElements tag="application">
             <activity android:name="com.votv.probe.VotVPhoneSetupActivity"
@@ -54,6 +52,118 @@ android {
 public native void nativeVotvForceExternalFilePathBase();
 public native void nativeVotvOnCutoutLayoutChanged(int width, int height);
 private boolean votvExpandCutout = true;
+private int votvDesiredRefreshFps = 0;
+
+private void votvApplyPreferredRefreshRateImmediate(int targetFps)
+{
+    if (targetFps &lt;= 0 || android.os.Build.VERSION.SDK_INT &lt; 23)
+    {
+        return;
+    }
+    try
+    {
+        android.view.WindowManager wm = getWindowManager();
+        if (wm == null) { return; }
+        android.view.Display display = wm.getDefaultDisplay();
+        if (display == null) { return; }
+        android.view.Display.Mode current = display.getMode();
+        android.view.Display.Mode[] modes = display.getSupportedModes();
+        if (current == null || modes == null || modes.length == 0) { return; }
+
+        android.view.Display.Mode exactMatch = null;
+        android.view.Display.Mode multipleMatch = null;
+        int multipleRate = Integer.MAX_VALUE;
+        android.view.Display.Mode geMatch = null;
+        int geRate = Integer.MAX_VALUE;
+        android.view.Display.Mode highestMatch = null;
+        float highestRate = 0.0f;
+
+        for (int i = 0; i &lt; modes.length; ++i)
+        {
+            android.view.Display.Mode m = modes[i];
+            if (m.getPhysicalWidth() != current.getPhysicalWidth() ||
+                m.getPhysicalHeight() != current.getPhysicalHeight())
+            {
+                continue;
+            }
+            float rawRate = m.getRefreshRate();
+            int rounded = Math.round(rawRate);
+            if (rawRate &gt; highestRate)
+            {
+                highestRate = rawRate;
+                highestMatch = m;
+            }
+            if (rounded == targetFps)
+            {
+                exactMatch = m;
+            }
+            if (targetFps &lt;= 60 &amp;&amp; rounded &gt;= 60 &amp;&amp; (rounded % targetFps) == 0 &amp;&amp; rounded &lt; multipleRate)
+            {
+                multipleRate = rounded;
+                multipleMatch = m;
+            }
+            if (rounded &gt;= targetFps &amp;&amp; rounded &lt; geRate)
+            {
+                geRate = rounded;
+                geMatch = m;
+            }
+        }
+
+        android.view.Display.Mode best = exactMatch;
+        if (best == null &amp;&amp; targetFps &lt;= 60) { best = multipleMatch; }
+        if (best == null) { best = geMatch; }
+        if (best == null) { best = highestMatch; }
+        if (best == null) { return; }
+
+        android.view.Window w = getWindow();
+        if (w != null)
+        {
+            android.view.WindowManager.LayoutParams params = w.getAttributes();
+            boolean changed = false;
+            if (params.preferredDisplayModeId != best.getModeId())
+            {
+                params.preferredDisplayModeId = best.getModeId();
+                changed = true;
+            }
+            if (Math.abs(params.preferredRefreshRate - best.getRefreshRate()) &gt; 0.25f)
+            {
+                params.preferredRefreshRate = best.getRefreshRate();
+                changed = true;
+            }
+            if (changed)
+            {
+                w.setAttributes(params);
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT &gt;= 30 &amp;&amp; MySurfaceView != null &amp;&amp; MySurfaceView.getHolder() != null)
+        {
+            android.view.Surface surf = MySurfaceView.getHolder().getSurface();
+            if (surf != null &amp;&amp; surf.isValid())
+            {
+                try
+                {
+                    java.lang.reflect.Method setFrameRate = android.view.Surface.class.getMethod("setFrameRate", float.class, int.class);
+                    setFrameRate.invoke(surf, best.getRefreshRate(), 0);
+                }
+                catch (Throwable ignored) {}
+            }
+        }
+    }
+    catch (Throwable ignored) {}
+}
+
+public void votvSetPreferredRefreshRate(final int targetFps)
+{
+    votvDesiredRefreshFps = targetFps;
+    runOnUiThread(new Runnable()
+    {
+        @Override
+        public void run()
+        {
+            votvApplyPreferredRefreshRateImmediate(targetFps);
+        }
+    });
+}
 
 private void votvApplyCutoutWindowModeImmediate(boolean bExpand)
 {
@@ -152,6 +262,121 @@ public void votvOpenExternalUrl(final String url)
         }
     });
 }
+
+public String votvGetDeviceHardwareSummary()
+{
+    String soc = "";
+    try
+    {
+        if (android.os.Build.VERSION.SDK_INT &gt;= 31)
+        {
+            java.lang.reflect.Field f = android.os.Build.class.getField("SOC_MODEL");
+            Object v = f.get(null);
+            if (v != null) { soc = String.valueOf(v); }
+        }
+    }
+    catch (Throwable ignored) {}
+    return "make=" + android.os.Build.MANUFACTURER
+        + "|model=" + android.os.Build.MODEL
+        + "|android=" + android.os.Build.VERSION.RELEASE
+        + "|sdk=" + android.os.Build.VERSION.SDK_INT
+        + "|soc=" + soc
+        + "|hardware=" + android.os.Build.HARDWARE
+        + "|board=" + android.os.Build.BOARD;
+}
+
+public String votvGetLastExitReason()
+{
+    if (android.os.Build.VERSION.SDK_INT &lt; 30)
+    {
+        return "";
+    }
+    try
+    {
+        android.app.ActivityManager am =
+            (android.app.ActivityManager) getSystemService(android.content.Context.ACTIVITY_SERVICE);
+        if (am == null) { return ""; }
+        java.lang.reflect.Method m = android.app.ActivityManager.class.getMethod(
+            "getHistoricalProcessExitReasons", String.class, int.class, int.class);
+        @SuppressWarnings("unchecked")
+        java.util.List&lt;?&gt; list = (java.util.List&lt;?&gt;) m.invoke(am, getPackageName(), 0, 5);
+        if (list == null || list.isEmpty()) { return ""; }
+        Object info = list.get(0);
+        Class&lt;?&gt; cls = info.getClass();
+        int reason = ((Integer) cls.getMethod("getReason").invoke(info)).intValue();
+        int status = ((Integer) cls.getMethod("getStatus").invoke(info)).intValue();
+        long pssKb = ((Long) cls.getMethod("getPss").invoke(info)).longValue();
+        long rssKb = ((Long) cls.getMethod("getRss").invoke(info)).longValue();
+        String desc = (String) cls.getMethod("getDescription").invoke(info);
+        String name;
+        switch (reason)
+        {
+            case 1: name = "EXIT_SELF"; break;
+            case 2: name = "SIGNALED"; break;
+            case 3: name = "LOW_MEMORY(LMK/OOM)"; break;
+            case 4: name = "CRASH_JAVA"; break;
+            case 5: name = "CRASH_NATIVE"; break;
+            case 6: name = "ANR"; break;
+            case 7: name = "INIT_FAILURE"; break;
+            case 8: name = "PERMISSION_CHANGE"; break;
+            case 9: name = "EXCESSIVE_RESOURCE"; break;
+            case 10: name = "USER_REQUESTED"; break;
+            case 11: name = "USER_STOPPED"; break;
+            case 12: name = "DEPENDENCY_DIED"; break;
+            default: name = "OTHER(" + reason + ")"; break;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(name);
+        if (status != 0) { sb.append(" sig=").append(status); }
+        if (pssKb &gt; 0 || rssKb &gt; 0)
+        {
+            sb.append(" pss=").append(pssKb / 1024L).append("MB rss=").append(rssKb / 1024L).append("MB");
+        }
+        if (desc != null &amp;&amp; !desc.isEmpty())
+        {
+            sb.append(" desc=").append(desc.replace('\n', ' ').trim());
+        }
+        return sb.toString();
+    }
+    catch (Throwable ignored) {}
+    return "";
+}
+
+public void votvShareDiagnosticsReport(final String reportText, final String subject)
+{
+    if (reportText == null || reportText.isEmpty())
+    {
+        return;
+    }
+    runOnUiThread(new Runnable()
+    {
+        @Override
+        public void run()
+        {
+            try
+            {
+                android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null)
+                {
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("VotV Report", reportText));
+                }
+            }
+            catch (Throwable ignored) {}
+            try
+            {
+                android.content.Intent sendIntent = new android.content.Intent(android.content.Intent.ACTION_SEND);
+                sendIntent.setType("text/plain");
+                sendIntent.putExtra(android.content.Intent.EXTRA_SUBJECT, subject != null ? subject : "VotV Mobile Report");
+                sendIntent.putExtra(android.content.Intent.EXTRA_TEXT, reportText);
+                android.content.Intent chooser = android.content.Intent.createChooser(sendIntent, subject != null ? subject : "Share VotV Log");
+                chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(chooser);
+            }
+            catch (Throwable ignored) {}
+        }
+    });
+}
         </insert>
     </gameActivityClassAdditions>
     <gameActivityOnCreateAdditions>
@@ -172,8 +397,18 @@ catch (Exception ignored)
     votvExpandCutout = true;
 }
 votvApplyCutoutWindowModeImmediate(votvExpandCutout);
+if (votvDesiredRefreshFps &gt; 0)
+{
+    votvApplyPreferredRefreshRateImmediate(votvDesiredRefreshFps);
+}
 com.votv.probe.VotVPhoneSetupActivity.ensureCommandLineAsset(this);
-HasAllFiles = com.votv.probe.VotVPhoneSetupActivity.areAllRequiredFilesPresent(this);
+boolean votvFilesPresent = com.votv.probe.VotVPhoneSetupActivity.areAllRequiredFilesPresent(this);
+boolean votvPauseForCrash = com.votv.probe.VotVPhoneSetupActivity.shouldPauseForPreMenuCrash(this);
+if (votvFilesPresent &amp;&amp; !votvPauseForCrash)
+{
+    com.votv.probe.VotVPhoneSetupActivity.markJavaBootStart(this);
+}
+HasAllFiles = votvFilesPresent &amp;&amp; !votvPauseForCrash;
         </insert>
     </gameActivityOnCreateAdditions>
     <gameActivityOnResumeAdditions>
@@ -182,6 +417,10 @@ bKeepScreenOn = true;
 getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 AndroidThunkJava_KeepScreenOn(true);
 votvApplyCutoutWindowModeImmediate(votvExpandCutout);
+if (votvDesiredRefreshFps &gt; 0)
+{
+    votvApplyPreferredRefreshRateImmediate(votvDesiredRefreshFps);
+}
         </insert>
     </gameActivityOnResumeAdditions>
 </root>

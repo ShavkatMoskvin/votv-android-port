@@ -1,8 +1,8 @@
-# Состояние на 02.12.2026
-- [x] Синхронизированы актуальные Source/Config/uproject (включая `GeneratedPhysMaterials.inl`, `GeneratedSkyFixPak.inl`, правки аудио в `VotV_Mobile.cpp` и `AndroidEngine.ini`); SDK/NDK/JDK/staging пути в INI удалены.
-- [x] Размер и SHA-256 актуального APK (`v0.1.1-beta`): 67 594 411 байт, `3bdd781dcd6105eef981faafbcba0d459bc232b988b66611ccf4bcebdc7ae759`.
-- [x] BYOA и DISCLAIMER обновлены; личный email в коммитах заменён на GitHub noreply.
-- [x] По живым тестам владельца ранее: OnePlus Pad 2 (OPD2403) — Game Mode, удержание экрана, разрешения, полноэкранный геймплей (60–74 FPS); OnePlus 9RT 5G (MT2110, сборка `7c24d49a…`) — 0 `SIGSEGV` при сворачивании/возврате и записи экрана.
-- [ ] Живая проверка текущего APK (`3bdd781d…`) на устройстве ещё предстоит: взрыв/пожар трансформатора, стук камней, звуки воды у бассейна и голубое небо в обучении.
-- [ ] RMX5011 (Adreno 830) и OPD2403: повторный тест актуальной сборки с фиксом возврата из фона ещё не проводился.
+# Состояние на 04.12.2026
+- [x] Синхронизированы актуальные Source/Config (`PhysicsDiskCache`, `MobileDeviceDiagnostics`, `ShaderTypesReady` Vulkan PSO/SPIR-V хуки для ARM Mali и Adreno, автоопределение железа, перехватчик вылетов до меню в `VotVPhoneSetupActivity.java`, `UE4CommandLine.txt`).
+- [x] Размер и SHA-256 актуального APK (`v0.1.2-beta`): 67 671 826 байт, `f94ac4713c4f9fa27242e890ed212b9ab3fe4edf4fb6bd39e930ee90dc543f74`.
+- [x] Живая проверка `v0.1.2-beta` на OnePlus 9RT 5G (MT2110, Adreno 660, 8 ГБ, Android 14): `PhysicsDiskCache` выгрузил `2 420` мешей (`228 MiB`) на диск и восстановил `1 890` мешей на `Untitled_1` без ошибок; пик RSS до Омеги `1 990 MiB`, `preLoad` `1 565 MiB`, `menu` `1 630 MiB` (пик `2 159 MiB`), `Untitled_1` t120 `1 602 MiB` (`pool=420 MiB`); ранние хуки Vulkan, возврат из фона и экспорт лога подтверждены.
+- [x] BYOA и DISCLAIMER актуальны; личные пути и email отсутствуют.
+- [ ] Проверка на физических устройствах с 6 ГБ ОЗУ, ARM Mali (MediaTek Dimensity) и Adreno 610 (сбор логов через встроенный перехватчик).
+- [ ] RMX5011 (Adreno 830) и OPD2403: повторный тест актуальной сборки.
 - [ ] Новая сборка очищенной Git-копии (без внешних плагинов/бинарников ThirdParty), длительный прогон и мультиплеер не проверены.

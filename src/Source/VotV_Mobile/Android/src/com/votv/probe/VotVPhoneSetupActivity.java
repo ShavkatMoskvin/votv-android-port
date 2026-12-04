@@ -118,6 +118,10 @@ public class VotVPhoneSetupActivity extends Activity {
     private Button cancelButton;
     private Button launchButton;
     private Button forceLaunchButton;
+    private LinearLayout crashBannerLayout;
+    private TextView crashBannerTextView;
+    private Button shareCrashLogButton;
+    private Button shareDiagSmallButton;
 
     public static File getVotvRootDir(Context ctx) {
         File ext = ctx.getExternalFilesDir(null);
@@ -129,6 +133,216 @@ public class VotVPhoneSetupActivity extends Activity {
 
     public static File getPaksDir(Context ctx) {
         return new File(getVotvRootDir(ctx), "VotV/Content/Paks");
+    }
+
+    public static File getSavedDir(Context ctx) {
+        return new File(getVotvRootDir(ctx), "VotV/Saved");
+    }
+
+    private static String readTextFileSafe(File f, int maxBytes) {
+        if (f == null || !f.isFile() || f.length() <= 0) {
+            return "";
+        }
+        FileInputStream in = null;
+        try {
+            int len = (int) Math.min(f.length(), (long) maxBytes);
+            byte[] buf = new byte[len];
+            in = new FileInputStream(f);
+            int total = 0;
+            while (total < len) {
+                int r = in.read(buf, total, len - total);
+                if (r <= 0) break;
+                total += r;
+            }
+            return new String(buf, 0, total, "UTF-8");
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            try { if (in != null) in.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    private static void writeTextFileSafe(File f, String text) {
+        FileOutputStream out = null;
+        try {
+            File parent = f.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            out = new FileOutputStream(f, false);
+            out.write(text.getBytes("UTF-8"));
+            out.flush();
+        } catch (Throwable ignored) {
+        } finally {
+            try { if (out != null) out.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    private static String readProcMemSummary() {
+        String raw = readTextFileSafe(new File("/proc/meminfo"), 4096);
+        if (raw.isEmpty()) { return ""; }
+        StringBuilder sb = new StringBuilder();
+        String[] lines = raw.split("\n");
+        for (String line : lines) {
+            if (line.startsWith("MemTotal:") || line.startsWith("MemAvailable:") ||
+                line.startsWith("SwapTotal:") || line.startsWith("SwapFree:")) {
+                if (sb.length() > 0) sb.append(" | ");
+                sb.append(line.replaceAll("\\s+", " ").trim());
+            }
+        }
+        return sb.toString();
+    }
+
+    private static final class ExitQueryResult {
+        long timestamp = 0L;
+        int reasonCode = 0;
+        boolean abnormal = false;
+        String summary = "";
+    }
+
+    private static ExitQueryResult queryLatestExitInfo(Context ctx) {
+        ExitQueryResult res = new ExitQueryResult();
+        if (android.os.Build.VERSION.SDK_INT < 30) {
+            return res;
+        }
+        try {
+            android.app.ActivityManager am =
+                (android.app.ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) { return res; }
+            java.lang.reflect.Method m = android.app.ActivityManager.class.getMethod(
+                "getHistoricalProcessExitReasons", String.class, int.class, int.class);
+            @SuppressWarnings("unchecked")
+            List<?> list = (List<?>) m.invoke(am, ctx.getPackageName(), 0, 5);
+            if (list == null || list.isEmpty()) { return res; }
+            Object info = list.get(0);
+            Class<?> cls = info.getClass();
+            int reason = ((Integer) cls.getMethod("getReason").invoke(info)).intValue();
+            int status = ((Integer) cls.getMethod("getStatus").invoke(info)).intValue();
+            long pssKb = ((Long) cls.getMethod("getPss").invoke(info)).longValue();
+            long rssKb = ((Long) cls.getMethod("getRss").invoke(info)).longValue();
+            long ts = ((Long) cls.getMethod("getTimestamp").invoke(info)).longValue();
+            String desc = (String) cls.getMethod("getDescription").invoke(info);
+            String name;
+            switch (reason) {
+                case 1: name = "EXIT_SELF"; break;
+                case 2: name = "SIGNALED"; break;
+                case 3: name = "LOW_MEMORY(LMK/OOM)"; break;
+                case 4: name = "CRASH_JAVA"; break;
+                case 5: name = "CRASH_NATIVE"; break;
+                case 6: name = "ANR"; break;
+                case 7: name = "INIT_FAILURE"; break;
+                case 8: name = "PERMISSION_CHANGE"; break;
+                case 9: name = "EXCESSIVE_RESOURCE"; break;
+                case 10: name = "USER_REQUESTED"; break;
+                case 11: name = "USER_STOPPED"; break;
+                case 12: name = "DEPENDENCY_DIED"; break;
+                default: name = "OTHER(" + reason + ")"; break;
+            }
+            res.timestamp = ts;
+            res.reasonCode = reason;
+            res.abnormal = (reason == 2 || reason == 3 || reason == 4 || reason == 5 ||
+                reason == 6 || reason == 7 || reason == 9);
+            StringBuilder sb = new StringBuilder();
+            sb.append(name);
+            if (status != 0) sb.append(" sig=").append(status);
+            if (pssKb > 0 || rssKb > 0) {
+                sb.append(" pss=").append(pssKb / 1024L).append("MB rss=").append(rssKb / 1024L).append("MB");
+            }
+            if (desc != null && !desc.isEmpty()) {
+                sb.append(" desc=").append(desc.replace('\n', ' ').trim());
+            }
+            res.summary = sb.toString();
+        } catch (Throwable ignored) {}
+        return res;
+    }
+
+    private static String buildPakInventoryText(Context ctx) {
+        File paks = getPaksDir(ctx);
+        StringBuilder sb = new StringBuilder();
+        for (PakSpec spec : REQUIRED_PAKS) {
+            File f = new File(paks, spec.name);
+            boolean ok = f.isFile() && f.length() >= spec.minBytes;
+            sb.append(ok ? "[OK] " : "[MISSING] ")
+              .append(spec.name)
+              .append(" (").append(f.isFile() ? formatBytes(f.length()) : "0").append(")\n");
+        }
+        File cmd = new File(getVotvRootDir(ctx), "UE4CommandLine.txt");
+        sb.append(cmd.isFile() ? "[OK] " : "[MISSING] ").append("UE4CommandLine.txt\n");
+        return sb.toString();
+    }
+
+    private static String buildPreMenuDiagnosticReport(Context ctx, String exitSummary, String nativeCrash, String earlyBoot) {
+        String soc = "";
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                Object v = android.os.Build.class.getField("SOC_MODEL").get(null);
+                if (v != null) soc = String.valueOf(v);
+            }
+        } catch (Throwable ignored) {}
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== VotV Mobile Boot/Crash Report ===\n");
+        sb.append("DEVICE=").append(android.os.Build.MANUFACTURER).append(" ").append(android.os.Build.MODEL)
+          .append(" | Android ").append(android.os.Build.VERSION.RELEASE)
+          .append(" (SDK ").append(android.os.Build.VERSION.SDK_INT).append(")\n");
+        sb.append("SOC=").append(!soc.isEmpty() ? soc : android.os.Build.HARDWARE)
+          .append(" | BOARD=").append(android.os.Build.BOARD)
+          .append(" | HW=").append(android.os.Build.HARDWARE).append("\n");
+        String mem = readProcMemSummary();
+        if (!mem.isEmpty()) {
+            sb.append("MEM=").append(mem).append("\n");
+        }
+        if (exitSummary != null && !exitSummary.isEmpty()) {
+            sb.append("ANDROID_EXIT=").append(exitSummary).append("\n");
+        }
+        if (nativeCrash != null && !nativeCrash.isEmpty()) {
+            sb.append("\n--- Native Signal Crash ---\n").append(nativeCrash.trim()).append("\n");
+        }
+        if (earlyBoot != null && !earlyBoot.isEmpty()) {
+            sb.append("\n--- Last Boot Stage ---\n").append(earlyBoot.trim()).append("\n");
+        }
+        sb.append("\n--- Installed Paks ---\n").append(buildPakInventoryText(ctx));
+        return sb.toString();
+    }
+
+    public static void markJavaBootStart(Context ctx) {
+        File saved = getSavedDir(ctx);
+        writeTextFileSafe(new File(saved, "VotV_EarlyBoot.txt"),
+            "STAGE=JAVA_ONCREATE\nTS=" + System.currentTimeMillis() + "\n");
+    }
+
+    public static boolean shouldPauseForPreMenuCrash(Context ctx) {
+        try {
+            File saved = getSavedDir(ctx);
+            File nativeCrashFile = new File(saved, "VotV_NativeCrash.txt");
+            File earlyBootFile = new File(saved, "VotV_EarlyBoot.txt");
+            String nativeCrash = readTextFileSafe(nativeCrashFile, 4096);
+            String earlyBoot = readTextFileSafe(earlyBootFile, 4096);
+            boolean hasNativeCrash = !nativeCrash.trim().isEmpty();
+
+            boolean reachedMenu = earlyBoot.contains("STAGE=MENU_LOADED")
+                || earlyBoot.contains("STAGE=GAME_LOADED")
+                || earlyBoot.contains("STAGE=CLEAN_EXIT");
+            boolean hasPreMenuBoot = !earlyBoot.trim().isEmpty() && !reachedMenu;
+
+            ExitQueryResult exitInfo = queryLatestExitInfo(ctx);
+            android.content.SharedPreferences prefs =
+                ctx.getSharedPreferences("VotVDiagPrefs", Context.MODE_PRIVATE);
+            long lastShownTs = prefs.getLong("lastShownCrashTs", 0L);
+            boolean newAbnormalExit = exitInfo.abnormal && exitInfo.timestamp > lastShownTs;
+
+            if (hasNativeCrash || (hasPreMenuBoot && newAbnormalExit)) {
+                String report = buildPreMenuDiagnosticReport(ctx, exitInfo.summary, nativeCrash, earlyBoot);
+                writeTextFileSafe(new File(saved, "VotV_LastPreMenuCrash.txt"), report);
+                if (nativeCrashFile.exists()) {
+                    nativeCrashFile.delete();
+                }
+                if (exitInfo.timestamp > lastShownTs) {
+                    prefs.edit().putLong("lastShownCrashTs", exitInfo.timestamp).apply();
+                }
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     public static boolean ensureCommandLineAsset(Context ctx) {
@@ -143,8 +357,13 @@ public class VotVPhoneSetupActivity extends Activity {
                 byte[] existing = new byte[(int) Math.min(target.length(), 16384L)];
                 checkIn = new FileInputStream(target);
                 int read = checkIn.read(existing);
-                if (read > 0 && new String(existing, 0, read, "UTF-8").contains("r.Vulkan.DelayAcquireBackBuffer=1")) {
-                    return true;
+                if (read > 0) {
+                    String cmdText = new String(existing, 0, read, "UTF-8");
+                    if (cmdText.contains("r.Vulkan.DelayAcquireBackBuffer=1") &&
+                        cmdText.contains("a.SupportNonVSyncMultipleFrameRates=1") &&
+                        cmdText.contains("PakCacheMaxBlockMemory=16")) {
+                        return true;
+                    }
                 }
             } catch (Throwable ignored) {
             } finally {
@@ -288,6 +507,32 @@ public class VotVPhoneSetupActivity extends Activity {
         header.addView(langButton);
         root.addView(header);
 
+        // Pre-menu crash banner (shown automatically only when previous launch crashed before menu)
+        crashBannerLayout = new LinearLayout(this);
+        crashBannerLayout.setOrientation(LinearLayout.VERTICAL);
+        crashBannerLayout.setBackground(boxBg(0xFF2D1616, 0xFFB84444, 8));
+        crashBannerLayout.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cbLp.topMargin = dp(8);
+        crashBannerTextView = new TextView(this);
+        crashBannerTextView.setTextColor(0xFFFFD8D0);
+        crashBannerTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        crashBannerLayout.addView(crashBannerTextView);
+
+        shareCrashLogButton = makeBtn("", 0xFF7A2820, 0xFFE36B5B, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                shareCurrentDiagnosticLog();
+            }
+        });
+        LinearLayout.LayoutParams sclLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sclLp.topMargin = dp(8);
+        crashBannerLayout.addView(shareCrashLogButton, sclLp);
+        crashBannerLayout.setVisibility(View.GONE);
+        root.addView(crashBannerLayout, cbLp);
+
         // Two columns on landscape phone
         LinearLayout cols = new LinearLayout(this);
         cols.setOrientation(LinearLayout.HORIZONTAL);
@@ -420,7 +665,17 @@ public class VotVPhoneSetupActivity extends Activity {
                 openExternalUrl(KOFI_URL);
             }
         });
-        linksRow.addView(openKofiButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams koLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        koLp.rightMargin = dp(5);
+        linksRow.addView(openKofiButton, koLp);
+
+        shareDiagSmallButton = makeBtn("", 0xFF3A251B, 0xFFC77B42, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                shareCurrentDiagnosticLog();
+            }
+        });
+        linksRow.addView(shareDiagSmallButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
         right.addView(linksRow, btnLp);
 
         progressLabelView = new TextView(this);
@@ -502,6 +757,8 @@ public class VotVPhoneSetupActivity extends Activity {
         openTgButton.setText(t("Telegram", "Telegram"));
         openBoostyButton.setText(t("Boosty", "Boosty"));
         openKofiButton.setText(t("Ko-fi", "Ko-fi"));
+        shareDiagSmallButton.setText(t("Лог", "Log"));
+        shareCrashLogButton.setText(t("Отправить лог вылета разработчику", "Share Crash Log with Developer"));
         cancelButton.setText(t("Отмена", "Cancel"));
         launchButton.setText(t("Запустить игру", "Launch Game"));
         forceLaunchButton.setText(t("Запустить как есть", "Force Launch"));
@@ -555,6 +812,78 @@ public class VotVPhoneSetupActivity extends Activity {
         pickFolderButton.setEnabled(!workerBusy);
         downloadPatchesButton.setEnabled(!workerBusy && missingPatches > 0);
         cancelButton.setVisibility(workerBusy ? View.VISIBLE : View.GONE);
+
+        File crashFile = new File(getSavedDir(this), "VotV_LastPreMenuCrash.txt");
+        String crashReport = readTextFileSafe(crashFile, 6144);
+        if (!crashReport.trim().isEmpty()) {
+            String summary = extractShortCrashLine(crashReport);
+            crashBannerTextView.setText(t(
+                "Прошлый запуск вылетел до главного меню!\n" + summary
+                    + "\nНажми кнопку ниже, чтобы скопировать и отправить лог в Telegram, затем можно снова нажать «Запустить игру».",
+                "Previous launch crashed before the main menu!\n" + summary
+                    + "\nTap below to copy & share the crash log to Telegram, then tap \"Launch Game\" to retry."
+            ));
+            crashBannerLayout.setVisibility(View.VISIBLE);
+        } else {
+            crashBannerLayout.setVisibility(View.GONE);
+        }
+    }
+
+    private String extractShortCrashLine(String report) {
+        String exitLine = "";
+        String stageLine = "";
+        String modLine = "";
+        String gpuLine = "";
+        for (String line : report.split("\n")) {
+            if (line.startsWith("ANDROID_EXIT=")) exitLine = line.substring("ANDROID_EXIT=".length()).trim();
+            else if (line.startsWith("STAGE=")) stageLine = line.substring("STAGE=".length()).trim();
+            else if (line.startsWith("MODULE=")) modLine = line.substring("MODULE=".length()).trim();
+            else if (line.startsWith("GPU=")) gpuLine = line.substring("GPU=".length()).trim();
+        }
+        StringBuilder sb = new StringBuilder();
+        if (!exitLine.isEmpty()) sb.append(t("Причина: ", "Reason: ")).append(exitLine);
+        if (!stageLine.isEmpty()) {
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(t("Этап: ", "Stage: ")).append(stageLine);
+        }
+        if (!modLine.isEmpty() && !modLine.equals("unknown")) {
+            int slash = modLine.lastIndexOf('/');
+            String shortMod = slash >= 0 ? modLine.substring(slash + 1) : modLine;
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append("SO: ").append(shortMod);
+        }
+        if (!gpuLine.isEmpty() && !gpuLine.equals("pending")) {
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append("GPU: ").append(gpuLine);
+        }
+        return sb.length() > 0 ? sb.toString() : t("Неизвестный сбой при старте", "Unknown startup crash");
+    }
+
+    private void shareCurrentDiagnosticLog() {
+        File saved = getSavedDir(this);
+        String report = readTextFileSafe(new File(saved, "VotV_LastPreMenuCrash.txt"), 8192);
+        if (report.trim().isEmpty()) {
+            ExitQueryResult exitInfo = queryLatestExitInfo(this);
+            String early = readTextFileSafe(new File(saved, "VotV_EarlyBoot.txt"), 4096);
+            String nativeC = readTextFileSafe(new File(saved, "VotV_NativeCrash.txt"), 4096);
+            report = buildPreMenuDiagnosticReport(this, exitInfo.summary, nativeC, early);
+        }
+        writeTextFileSafe(new File(saved, "VotV_DiagReport.txt"), report);
+        try {
+            android.content.ClipboardManager cm =
+                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("VotV Crash Log", report));
+            }
+        } catch (Throwable ignored) {}
+        setProgressText(t("Лог скопирован в буфер и сохранён в Saved/VotV_DiagReport.txt", "Log copied to clipboard and saved to Saved/VotV_DiagReport.txt"), false);
+        try {
+            Intent sendIntent = new Intent(Intent.ACTION_SEND);
+            sendIntent.setType("text/plain");
+            sendIntent.putExtra(Intent.EXTRA_SUBJECT, "VotV Mobile Crash Log (" + android.os.Build.MODEL + ")");
+            sendIntent.putExtra(Intent.EXTRA_TEXT, report);
+            startActivity(Intent.createChooser(sendIntent, t("Отправить лог", "Share Log")));
+        } catch (Throwable ignored) {}
     }
 
     private void setProgressText(final String msg, final boolean running) {
@@ -1063,6 +1392,11 @@ public class VotVPhoneSetupActivity extends Activity {
 
     private void finishAndLaunchGame() {
         ensureCommandLineAsset(this);
+        File crashFile = new File(getSavedDir(this), "VotV_LastPreMenuCrash.txt");
+        if (crashFile.exists()) {
+            crashFile.delete();
+        }
+        markJavaBootStart(this);
         Intent res = new Intent();
         res.putExtra(GameActivity.DOWNLOAD_RETURN_NAME, GameActivity.DOWNLOAD_COMPLETED_OK);
         setResult(RESULT_OK, res);

@@ -1,4 +1,5 @@
 #include "MobileGraphicsBudget.h"
+#include "MobileDeviceDiagnostics.h"
 #include "MobileRenderCandidates.h"
 #include "MobilePerformanceProbe.h"
 #include "VotV_Mobile.h"
@@ -27,6 +28,9 @@
 #include "Misc/Parse.h"
 #include "String/LexFromString.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "HAL/PlatformFileManager.h"
 #include "RHI.h"
 #include "UObject/Class.h"
 #include "UObject/ObjectKey.h"
@@ -61,15 +65,15 @@ struct FMobilePresetDefaults
 };
 const FMobilePresetDefaults PresetDefaults[] = {
 	// 0: Minimum (max FPS for weak/throttling Adreno GPUs)
-	{0.55f, 0, 0.45f, 1, 0, 0},
+	{0.55f, 0, 0.35f, 1, 0, 0},
 	// 1: Balanced (default mobile readability + cooler thermals + stable FPS + authentic 3D grass)
-	{0.62f, 1, 0.55f, 2, 1, 1},
+	{0.62f, 1, 0.50f, 2, 1, 1},
 	// 2: Original (restores PC-like visuals within mobile memory safety caps)
 	{1.00f, 3, 1.00f, 3, 2, 2},
 };
 #if PLATFORM_ANDROID
 const TCHAR* Section = TEXT("VotVMobile.Graphics");
-const int32 CurrentBudgetVersion = 9;
+const int32 CurrentBudgetVersion = 10;
 UFunction* CreateFunction = nullptr;
 FNativeFuncPtr OriginalCreate = nullptr;
 UFunction* ConsoleCommandFunction = nullptr;
@@ -81,10 +85,17 @@ bool bPendingGameApplySync = false;
 double GameApplySyncDeadline = 0;
 bool bPendingMobileReenforce = false;
 double MobileReenforceDeadline = 0;
+bool bPendingGraphicsConfigDiskFlush = false;
+double LastGraphicsConfigFlushSec = -10.0;
+double NextGraphicsConfigFlushSec = 0.0;
 float LastSeenGameGamma = -1.0f;
+int32 LastSeenGameFps = -1;
+int32 InitialGameFpsAtPanelOpen = -1;
 bool bSettingsPanelOpen = false;
 int32 AppliedFramePace = 0;
 int32 RequestedFramePace = 0;
+int32 AppliedWindowRefreshFps = 0;
+double NativeFpsApplyWindowUntil = -1.0;
 TAutoConsoleVariable<int32> CVarSustained30(TEXT("votv.MobileSustained30"), 0,
 	TEXT("Session-only SM5 test: cap FPS at 30 and scene scale at 80%. 0 restores saved requests."));
 bool bSustained30Active = false;
@@ -92,13 +103,36 @@ bool bMapLoadInProgress = false;
 bool bMenuOrPauseCapActive = true;
 TAutoConsoleVariable<int32> CVarMobileMemoryPressureBudget(TEXT("votv.MobileMemoryPressureBudget"), 1,
 	TEXT("Lower the Android texture pool under low available system RAM. 0 disables the pressure adjustment."));
-constexpr int32 NormalTexturePoolMB = 480;
-constexpr int32 LowMemoryTexturePoolMB = 360;
-constexpr int32 BackgroundTexturePoolMB = 180;
-int32 TexturePoolLimitMB = NormalTexturePoolMB;
-int32 TextureUploadLimitMB = 24;
+constexpr int32 HighRamTexturePoolMB = 512;
+constexpr int32 HighRamPressureTexturePoolMB = 320;
+constexpr int32 HighRamBackgroundTexturePoolMB = 160;
+constexpr int32 NormalTexturePoolMB = 420;
+constexpr int32 LowMemoryTexturePoolMB = 260;
+constexpr int32 BackgroundTexturePoolMB = 140;
+constexpr int32 LowRamNormalTexturePoolMB = 200;
+constexpr int32 LowRamPressureTexturePoolMB = 140;
+constexpr int32 LowRamBackgroundTexturePoolMB = 96;
+constexpr int32 LoadingMenuTexturePoolMB = 160;
+constexpr int32 LowRamLoadingMenuTexturePoolMB = 128;
+constexpr uint64 LowRamDeviceThresholdBytes = 6400ULL * 1024ULL * 1024ULL; // 6.25 GiB (covers all 6 GB & 4 GB Android devices; 8 GB phones report ~7.0-7.5 GiB)
+int32 TexturePoolLimitMB = LoadingMenuTexturePoolMB;
+int32 TextureUploadLimitMB = 16;
 bool bLowMemoryTexturePool = false;
 double TexturePoolRecoverySince = -1.0;
+bool bEarlyLowRamBootApplied = false;
+bool bEarlyLowRamBootActive = false;
+
+bool DetectLowRamHardware()
+{
+	const FMobileDeviceHardwareInfo& Hw = GetMobileDeviceHardwareInfo();
+	if (Hw.bEarlyInitialized && Hw.TotalRamMiB > 0)
+	{
+		return Hw.RamTier == 0;
+	}
+	const FPlatformMemoryConstants& MemConst = FPlatformMemory::GetConstants();
+	const uint64 TotalBytes = MemConst.TotalPhysical;
+	return TotalBytes > 0 && TotalBytes <= LowRamDeviceThresholdBytes;
+}
 struct FPortalTarget
 {
 	TWeakObjectPtr<UTextureRenderTarget2D> Target;
@@ -228,6 +262,84 @@ bool AccessGameSavedGamma(UWorld* World, bool bWrite, float& InOutGamma)
 	return true;
 }
 
+bool AccessGameSavedFps(UWorld* World, bool bWrite, int32& InOutRawFps)
+{
+	AGameModeBase* GameMode = World ? World->GetAuthGameMode() : nullptr;
+	if (!IsValid(GameMode) || GameMode->GetClass()->GetPathName() != TEXT("/Game/main/mainGamemode.mainGamemode_C")) { return false; }
+	FObjectPropertyBase* SaveProperty = FindFProperty<FObjectPropertyBase>(GameMode->GetClass(), TEXT("save_main"));
+	UObject* Save = SaveProperty ? SaveProperty->GetObjectPropertyValue_InContainer(GameMode) : nullptr;
+	if (!IsValid(Save)) { return false; }
+	FStructProperty* Values = FindFProperty<FStructProperty>(Save->GetClass(), TEXT("settings"));
+	if (!Values || !Values->Struct) { return false; }
+	FProperty* Prop = FindFProperty<FProperty>(Values->Struct, TEXT("M_fps_63_9768EF8143893BEACF7D268A9DD2A42A"));
+	if (!Prop)
+	{
+		for (TFieldIterator<FProperty> It(Values->Struct); It; ++It)
+		{
+			if (It->GetName().StartsWith(TEXT("M_fps_")))
+			{
+				Prop = *It;
+				break;
+			}
+		}
+	}
+	FIntProperty* IntField = CastField<FIntProperty>(Prop);
+	FFloatProperty* FloatField = CastField<FFloatProperty>(Prop);
+	if (!IntField && !FloatField) { return false; }
+	void* Data = Values->ContainerPtrToValuePtr<void>(Save);
+	if (bWrite)
+	{
+		if (IntField) { IntField->SetPropertyValue_InContainer(Data, InOutRawFps); }
+		else { FloatField->SetPropertyValue_InContainer(Data, float(InOutRawFps)); }
+	}
+	else
+	{
+		InOutRawFps = IntField ? IntField->GetPropertyValue_InContainer(Data) : FMath::RoundToInt(FloatField->GetPropertyValue_InContainer(Data));
+	}
+	return true;
+}
+
+bool ReadGameSavedFps(UWorld* WorldHint, int32& OutRawFps)
+{
+	if (WorldHint && IsValid(WorldHint) && WorldHint->IsGameWorld() && AccessGameSavedFps(WorldHint, false, OutRawFps))
+	{
+		return true;
+	}
+	if (GEngine)
+	{
+		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+		{
+			UWorld* W = Ctx.World();
+			if (IsValid(W) && W->IsGameWorld() && AccessGameSavedFps(W, false, OutRawFps))
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void WriteGameSavedFps(UWorld* WorldHint, int32 TargetFps)
+{
+	if (WorldHint && IsValid(WorldHint) && WorldHint->IsGameWorld() && AccessGameSavedFps(WorldHint, true, TargetFps))
+	{
+		LastSeenGameFps = TargetFps;
+		return;
+	}
+	if (GEngine)
+	{
+		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+		{
+			UWorld* W = Ctx.World();
+			if (IsValid(W) && W->IsGameWorld() && AccessGameSavedFps(W, true, TargetFps))
+			{
+				LastSeenGameFps = TargetFps;
+				return;
+			}
+		}
+	}
+}
+
 void SyncBrightnessWithGameWorld(UWorld* WorldHint, bool bWriteToGame)
 {
 	auto HandleWorld = [&](UWorld* W) -> bool
@@ -283,7 +395,7 @@ void ApplyBrightnessSettings(UWorld* WorldHint = nullptr)
 
 int32 NormalizeTargetFPS(int32 RawFps)
 {
-	if (RawFps <= 0) { return 60; }
+	if (RawFps <= 0) { return 120; }
 	// A cap is an upper bound, including original-game/custom values such as 45/90.
 	return FMath::Clamp(RawFps, 1, 120);
 }
@@ -293,7 +405,7 @@ FIntPoint PortalDimensions(FIntPoint Original)
 	FIntPoint Scaled(
 		FMath::Max(1, FMath::RoundToInt(Original.X * Settings.PortalScale)),
 		FMath::Max(1, FMath::RoundToInt(Original.Y * Settings.PortalScale)));
-	constexpr int64 MaxPortalPixels = 512LL * 256LL;
+	const int64 MaxPortalPixels = IsMobileLowRamModeActive() ? (256LL * 128LL) : (512LL * 256LL);
 	const int64 PixelCount = int64(Scaled.X) * int64(Scaled.Y);
 	if (PixelCount > MaxPortalPixels && Scaled.X > 0 && Scaled.Y > 0)
 	{
@@ -326,7 +438,7 @@ void CreateTargetThunk(UObject* Context, FFrame& Stack, RESULT_DECL)
 	FIntPoint Size = Portal ? PortalDimensions(OriginalSize) : OriginalSize;
 	if (!Portal && Width > 0 && Height > 0)
 	{
-		constexpr int64 MaxNonPortalPixels = 1024LL * 512LL;
+		const int64 MaxNonPortalPixels = IsMobileLowRamModeActive() ? (512LL * 256LL) : (1024LL * 512LL);
 		const int64 PixelCount = int64(Width) * int64(Height);
 		if (PixelCount > MaxNonPortalPixels)
 		{
@@ -521,7 +633,8 @@ void ReleaseScalabilityOverridesToScalability()
 		TEXT("r.SkyLight.RealTimeReflectionCapture"), TEXT("r.SSS.Quality"), TEXT("r.SSS.Scale"),
 		TEXT("r.ParticleLODBias"), TEXT("r.ParticleLightQuality"), TEXT("r.EmitterSpawnRateScale"), TEXT("FX.MaxCPUParticlesPerEmitter"),
 		TEXT("r.DetailMode"), TEXT("r.MipMapLODBias"), TEXT("r.StaticMeshLODDistanceScale"), TEXT("r.Streaming.MipBias"), TEXT("r.MaxAnisotropy"),
-		TEXT("r.SSR.Quality"), TEXT("r.VolumetricFog"), TEXT("r.HZBOcclusion"), TEXT("r.SSGI.Enable")
+		TEXT("r.SSR.Quality"), TEXT("r.VolumetricFog"), TEXT("r.HZBOcclusion"), TEXT("r.SSGI.Enable"),
+		TEXT("foliage.MinimumScreenSize"), TEXT("r.LandscapeLODBias")
 	};
 	for (const TCHAR* Name : Names)
 	{
@@ -538,17 +651,50 @@ void ReleaseScalabilityOverridesToScalability()
 	}
 }
 
+void ApplyWindowPreferredRefreshRate(int32 TargetFps)
+{
+	if (TargetFps <= 0 || AppliedWindowRefreshFps == TargetFps) { return; }
+	JNIEnv* Env = AndroidJavaEnv::GetJavaEnv(true);
+	jobject Activity = AndroidJavaEnv::GetGameActivityThis();
+	if (!Env || !Activity) { return; }
+	jclass ActivityClass = Env->GetObjectClass(Activity);
+	if (!ActivityClass) { return; }
+	jmethodID Method = Env->GetMethodID(ActivityClass, "votvSetPreferredRefreshRate", "(I)V");
+	Env->DeleteLocalRef(ActivityClass);
+	if (Method)
+	{
+		Env->CallVoidMethod(Activity, Method, jint(TargetFps));
+		if (Env->ExceptionCheck())
+		{
+			Env->ExceptionClear();
+		}
+		else
+		{
+			AppliedWindowRefreshFps = TargetFps;
+		#if UE_BUILD_SHIPPING
+			__android_log_print(ANDROID_LOG_INFO, "VotVDisplay", "MOBILE_WINDOW_REFRESH_RATE: requested=%d", TargetFps);
+		#else
+			UE_LOG(LogTemp, Display, TEXT("MOBILE_WINDOW_REFRESH_RATE: requested=%d"), TargetFps);
+		#endif
+		}
+	}
+}
+
 void ApplyRequestedFramePace()
 {
-	const int32 Target = EffectiveAppliedFPS();
+	// Keep the hardware display mode / Vulkan frame pacer aligned with the player's gameplay FPS target.
+	// Menu/pause 30 FPS capping is enforced by t.MaxFPS without downshifting the Android display to 60 Hz,
+	// avoiding OEM refresh-rate lockups when returning from pause/menu to 90/120/144 Hz gameplay.
+	const int32 Target = EffectiveTargetFPS();
+	ApplyWindowPreferredRefreshRate(Target);
 	if (!GIsRHIInitialized || !FPlatformRHIFramePacer::IsEnabled() || RequestedFramePace == Target) { return; }
 	RequestedFramePace = Target;
 	const bool bSupported = FPlatformRHIFramePacer::SupportsFramePace(Target);
 	int32 SelectedPace = bSupported ? Target : 0;
 	if (!bSupported)
 	{
-		// Never leave a stale faster pacer or silently increase a requested cap.
-		const int32 Fallbacks[] = {120, 90, 60, 45, 40, 30, 24, 20, 15, 10, 5, 1};
+		// Include 119/89/59 to absorb UE 4.27 GameActivity's truncating (int)getRefreshRate() on 119.88/89.9/59.94 Hz panels.
+		const int32 Fallbacks[] = {144, 120, 119, 90, 89, 60, 59, 45, 40, 30, 24, 20, 15, 10, 5, 1};
 		for (int32 Pace : Fallbacks)
 		{
 			if (Pace <= Target && FPlatformRHIFramePacer::SupportsFramePace(Pace))
@@ -559,31 +705,133 @@ void ApplyRequestedFramePace()
 	}
 	if (SelectedPace > 0) { FPlatformRHIFramePacer::SetFramePace(SelectedPace); }
 	AppliedFramePace = FPlatformRHIFramePacer::GetFramePace();
+#if UE_BUILD_SHIPPING
+	__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+		"MOBILE_FRAME_PACE: requested=%d supported=%d selected=%d actual=%d",
+		Target, bSupported ? 1 : 0, SelectedPace, AppliedFramePace);
+#endif
 	UE_LOG(LogTemp, Display, TEXT("MOBILE_FRAME_PACE: requested=%d supported=%d actual=%d (reported pacer, not measured FPS)"),
 		Target, bSupported ? 1 : 0, AppliedFramePace);
 }
 
+FString GetDedicatedGraphicsConfigPath()
+{
+	return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Config"), TEXT("MobileGraphicsSettings.cfg"));
+}
+
+bool SaveGraphicsConfigChecked(const FString& Path, const FString& Contents)
+{
+	IPlatformFile& Files = FPlatformFileManager::Get().GetPlatformFile();
+	const FString Directory = FPaths::GetPath(Path);
+	const FString Temporary = Path + TEXT(".tmp");
+	const FString Backup = Path + TEXT(".previous");
+	if (!Files.DirectoryExists(*Directory) && !Files.CreateDirectoryTree(*Directory))
+	{
+		UE_LOG(LogTemp, Error, TEXT("MOBILE_GRAPHICS_SETTINGS_SAVE_FAILED: stage=create_directory path=%s"), *Path);
+		return false;
+	}
+	if (!FFileHelper::SaveStringToFile(Contents, *Temporary, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
+		UE_LOG(LogTemp, Error, TEXT("MOBILE_GRAPHICS_SETTINGS_SAVE_FAILED: stage=write_temporary path=%s"), *Path);
+		return false;
+	}
+	FString ReadBack;
+	if (!FFileHelper::LoadFileToString(ReadBack, *Temporary) || ReadBack != Contents)
+	{
+		UE_LOG(LogTemp, Error, TEXT("MOBILE_GRAPHICS_SETTINGS_SAVE_FAILED: stage=verify_temporary path=%s"), *Path);
+		return false;
+	}
+	const bool HadPrevious = Files.FileExists(*Path);
+	if (HadPrevious)
+	{
+		if (Files.FileExists(*Backup) && !Files.DeleteFile(*Backup))
+		{
+			UE_LOG(LogTemp, Error, TEXT("MOBILE_GRAPHICS_SETTINGS_SAVE_FAILED: stage=prepare_backup path=%s"), *Path);
+			return false;
+		}
+		if (!Files.MoveFile(*Backup, *Path))
+		{
+			UE_LOG(LogTemp, Error, TEXT("MOBILE_GRAPHICS_SETTINGS_SAVE_FAILED: stage=backup_previous path=%s"), *Path);
+			return false;
+		}
+	}
+	if (!Files.MoveFile(*Path, *Temporary))
+	{
+		if (HadPrevious) { Files.MoveFile(*Path, *Backup); }
+		UE_LOG(LogTemp, Error, TEXT("MOBILE_GRAPHICS_SETTINGS_SAVE_FAILED: stage=commit path=%s"), *Path);
+		return false;
+	}
+	ReadBack.Reset();
+	if (!FFileHelper::LoadFileToString(ReadBack, *Path) || ReadBack != Contents)
+	{
+		if (HadPrevious && Files.DeleteFile(*Path)) { Files.MoveFile(*Path, *Backup); }
+		UE_LOG(LogTemp, Error, TEXT("MOBILE_GRAPHICS_SETTINGS_SAVE_FAILED: stage=verify_committed path=%s"), *Path);
+		return false;
+	}
+	return true;
+}
+
+void FlushMobileGraphicsSettingsToDiskNow()
+{
+	bPendingGraphicsConfigDiskFlush = false;
+	LastGraphicsConfigFlushSec = FPlatformTime::Seconds();
+	if (GConfig && !GGameUserSettingsIni.IsEmpty())
+	{
+		GConfig->SetInt(Section, TEXT("BudgetVersion"), CurrentBudgetVersion, GGameUserSettingsIni);
+		GConfig->SetFloat(Section, TEXT("RenderScale"), Settings.RenderScale, GGameUserSettingsIni);
+		GConfig->SetFloat(Section, TEXT("PortalScale"), Settings.PortalScale, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("TargetFPS"), Settings.TargetFPS, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("MobileMSAA"), Settings.MobileMSAA, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("AAMode"), Settings.AAMode, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("QualityPreset"), Settings.QualityPreset, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("ShadowLevel"), Settings.ShadowLevel, GGameUserSettingsIni);
+		GConfig->SetFloat(Section, TEXT("ViewDistanceScale"), Settings.ViewDistanceScale, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("FoliageLevel"), Settings.FoliageLevel, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("EffectsLevel"), Settings.EffectsLevel, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("DetailLevel"), Settings.DetailLevel, GGameUserSettingsIni);
+		GConfig->SetFloat(Section, TEXT("Brightness"), Settings.Brightness, GGameUserSettingsIni);
+		GConfig->SetBool(Section, TEXT("AutoExposure"), Settings.bAutoExposure, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("DisplayScaleMode"), Settings.DisplayScaleMode, GGameUserSettingsIni);
+		GConfig->SetBool(Section, TEXT("ExpandCutout"), Settings.bExpandCutout, GGameUserSettingsIni);
+		GConfig->SetBool(Section, TEXT("UnlockAspectRatio"), Settings.bUnlockAspectRatio, GGameUserSettingsIni);
+		GConfig->SetInt(Section, TEXT("PerfOverlayMode"), Settings.PerfOverlayMode, GGameUserSettingsIni);
+		GConfig->Flush(false, GGameUserSettingsIni);
+	}
+
+	TArray<FString> Lines;
+	Lines.Add(FString::Printf(TEXT("BudgetVersion=%d"), CurrentBudgetVersion));
+	Lines.Add(FString::Printf(TEXT("RenderScale=%.4f"), Settings.RenderScale));
+	Lines.Add(FString::Printf(TEXT("PortalScale=%.4f"), Settings.PortalScale));
+	Lines.Add(FString::Printf(TEXT("TargetFPS=%d"), Settings.TargetFPS));
+	Lines.Add(FString::Printf(TEXT("MobileMSAA=%d"), Settings.MobileMSAA));
+	Lines.Add(FString::Printf(TEXT("AAMode=%d"), Settings.AAMode));
+	Lines.Add(FString::Printf(TEXT("QualityPreset=%d"), Settings.QualityPreset));
+	Lines.Add(FString::Printf(TEXT("ShadowLevel=%d"), Settings.ShadowLevel));
+	Lines.Add(FString::Printf(TEXT("ViewDistanceScale=%.4f"), Settings.ViewDistanceScale));
+	Lines.Add(FString::Printf(TEXT("FoliageLevel=%d"), Settings.FoliageLevel));
+	Lines.Add(FString::Printf(TEXT("EffectsLevel=%d"), Settings.EffectsLevel));
+	Lines.Add(FString::Printf(TEXT("DetailLevel=%d"), Settings.DetailLevel));
+	Lines.Add(FString::Printf(TEXT("Brightness=%.4f"), Settings.Brightness));
+	Lines.Add(FString::Printf(TEXT("AutoExposure=%d"), Settings.bAutoExposure ? 1 : 0));
+	Lines.Add(FString::Printf(TEXT("DisplayScaleMode=%d"), Settings.DisplayScaleMode));
+	Lines.Add(FString::Printf(TEXT("ExpandCutout=%d"), Settings.bExpandCutout ? 1 : 0));
+	Lines.Add(FString::Printf(TEXT("UnlockAspectRatio=%d"), Settings.bUnlockAspectRatio ? 1 : 0));
+	Lines.Add(FString::Printf(TEXT("PerfOverlayMode=%d"), Settings.PerfOverlayMode));
+	SaveGraphicsConfigChecked(GetDedicatedGraphicsConfigPath(), FString::Join(Lines, TEXT("\n")) + TEXT("\n"));
+}
+
 void SaveMobileGraphicsSettingsToConfig()
 {
-	if (!GConfig || GGameUserSettingsIni.IsEmpty()) { return; }
-	GConfig->SetInt(Section, TEXT("BudgetVersion"), CurrentBudgetVersion, GGameUserSettingsIni);
-	GConfig->SetFloat(Section, TEXT("RenderScale"), Settings.RenderScale, GGameUserSettingsIni);
-	GConfig->SetFloat(Section, TEXT("PortalScale"), Settings.PortalScale, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("TargetFPS"), Settings.TargetFPS, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("MobileMSAA"), Settings.MobileMSAA, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("AAMode"), Settings.AAMode, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("QualityPreset"), Settings.QualityPreset, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("ShadowLevel"), Settings.ShadowLevel, GGameUserSettingsIni);
-	GConfig->SetFloat(Section, TEXT("ViewDistanceScale"), Settings.ViewDistanceScale, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("FoliageLevel"), Settings.FoliageLevel, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("EffectsLevel"), Settings.EffectsLevel, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("DetailLevel"), Settings.DetailLevel, GGameUserSettingsIni);
-	GConfig->SetFloat(Section, TEXT("Brightness"), Settings.Brightness, GGameUserSettingsIni);
-	GConfig->SetBool(Section, TEXT("AutoExposure"), Settings.bAutoExposure, GGameUserSettingsIni);
-	GConfig->SetInt(Section, TEXT("DisplayScaleMode"), Settings.DisplayScaleMode, GGameUserSettingsIni);
-	GConfig->SetBool(Section, TEXT("ExpandCutout"), Settings.bExpandCutout, GGameUserSettingsIni);
-	GConfig->SetBool(Section, TEXT("UnlockAspectRatio"), Settings.bUnlockAspectRatio, GGameUserSettingsIni);
-	GConfig->Flush(false, GGameUserSettingsIni);
+	const double Now = FPlatformTime::Seconds();
+	if (Now - LastGraphicsConfigFlushSec >= 0.35)
+	{
+		FlushMobileGraphicsSettingsToDiskNow();
+	}
+	else
+	{
+		bPendingGraphicsConfigDiskFlush = true;
+		NextGraphicsConfigFlushSec = Now + 0.35;
+	}
 }
 
 int32 AppliedCutoutState = -1;
@@ -959,6 +1207,31 @@ void ConsoleCommandThunk(UObject* Context, FFrame& Stack, RESULT_DECL)
 		{
 			EffectiveValue = FMath::Clamp(RequestedValue, 1, 4);
 		}
+		else if (Name.Equals(TEXT("t.MaxFPS"), ESearchCase::IgnoreCase))
+		{
+			const bool bExplicitApply = (bPendingGameApplySync || FPlatformTime::Seconds() <= NativeFpsApplyWindowUntil);
+			int32 CurrentGameFps = -1;
+			const bool bHasGameFps = ReadGameSavedFps(nullptr, CurrentGameFps);
+			const bool bUserChangedNativeFps = bExplicitApply && bHasGameFps &&
+				(InitialGameFpsAtPanelOpen >= 0 ? CurrentGameFps != InitialGameFpsAtPanelOpen : RequestedValue != Settings.TargetFPS);
+			if (bUserChangedNativeFps)
+			{
+				Settings.TargetFPS = NormalizeTargetFPS(RequestedValue);
+				InitialGameFpsAtPanelOpen = CurrentGameFps;
+				LastSeenGameFps = CurrentGameFps;
+				SaveMobileGraphicsSettingsToConfig();
+				ApplyRequestedFramePace();
+			}
+			EffectiveValue = EffectiveAppliedFPS();
+			if (EffectiveValue != RequestedValue)
+			{
+			#if UE_BUILD_SHIPPING
+				__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
+					"MOBILE_GAME_CONSOLE_FPS_OVERRIDDEN: gameRequested=%d applied=%d targetFPS=%d explicitApply=%d userChanged=%d",
+					RequestedValue, EffectiveValue, Settings.TargetFPS, bExplicitApply ? 1 : 0, bUserChangedNativeFps ? 1 : 0);
+			#endif
+			}
+		}
 		else if (Name.Equals(TEXT("r.MaterialQualityLevel"), ESearchCase::IgnoreCase) &&
 			RequestedValue >= 0 && RequestedValue <= 3)
 		{
@@ -1011,6 +1284,24 @@ void ConsoleCommandThunk(UObject* Context, FFrame& Stack, RESULT_DECL)
 		else if (Name.Equals(TEXT("r.EyeAdaptationQuality"), ESearchCase::IgnoreCase))
 		{
 			EffectiveFloat = FMath::Clamp(RequestedFloat, 0.0f, 2.0f);
+		}
+		else if (Name.Equals(TEXT("t.MaxFPS"), ESearchCase::IgnoreCase))
+		{
+			const int32 RoundedReq = FMath::RoundToInt(RequestedFloat);
+			const bool bExplicitApply = (bPendingGameApplySync || FPlatformTime::Seconds() <= NativeFpsApplyWindowUntil);
+			int32 CurrentGameFps = -1;
+			const bool bHasGameFps = ReadGameSavedFps(nullptr, CurrentGameFps);
+			const bool bUserChangedNativeFps = bExplicitApply && bHasGameFps &&
+				(InitialGameFpsAtPanelOpen >= 0 ? CurrentGameFps != InitialGameFpsAtPanelOpen : RoundedReq != Settings.TargetFPS);
+			if (bUserChangedNativeFps)
+			{
+				Settings.TargetFPS = NormalizeTargetFPS(RoundedReq);
+				InitialGameFpsAtPanelOpen = CurrentGameFps;
+				LastSeenGameFps = CurrentGameFps;
+				SaveMobileGraphicsSettingsToConfig();
+				ApplyRequestedFramePace();
+			}
+			EffectiveFloat = float(EffectiveAppliedFPS());
 		}
 		if (!FMath::IsNearlyEqual(EffectiveFloat, RequestedFloat, 0.001f))
 		{
@@ -1119,13 +1410,15 @@ void ApplyGranularScalabilitySettings()
 	if (Settings.QualityPreset == 3) { return; }
 
 	const bool bSM5 = IsSM5OrHigher();
+	const bool bLowRam = IsMobileLowRamModeActive();
 	const int32 ShadowIdx = FMath::Clamp(Settings.ShadowLevel, 0, int32(UE_ARRAY_COUNT(ShadowProfiles)) - 1);
 	const FMobileShadowProfile& Shadow = ShadowProfiles[ShadowIdx];
-	const int32 TargetCascades = bSM5 ? Shadow.ShadowCascades : FMath::Min(Shadow.ShadowCascades, 1);
+	const int32 TargetCascades = (bSM5 && !bLowRam) ? Shadow.ShadowCascades : FMath::Min(Shadow.ShadowCascades, 1);
+	const int32 TargetShadowRes = bLowRam ? FMath::Min(Shadow.ShadowMaxResolution, 512) : Shadow.ShadowMaxResolution;
 	SetIntScalability(TEXT("sg.ShadowQuality"), ShadowIdx);
 	SetIntScalability(TEXT("r.ShadowQuality"), Shadow.ShadowQuality);
-	SetIntScalability(TEXT("r.Shadow.MaxResolution"), Shadow.ShadowMaxResolution);
-	SetIntScalability(TEXT("r.Shadow.MaxCSMResolution"), Shadow.ShadowMaxResolution);
+	SetIntScalability(TEXT("r.Shadow.MaxResolution"), TargetShadowRes);
+	SetIntScalability(TEXT("r.Shadow.MaxCSMResolution"), TargetShadowRes);
 	SetFloatScalability(TEXT("r.Shadow.DistanceScale"), Shadow.ShadowDistanceScale);
 	SetIntScalability(TEXT("r.Shadow.CSM.MaxCascades"), TargetCascades);
 	if (!bSM5)
@@ -1134,13 +1427,14 @@ void ApplyGranularScalabilitySettings()
 	}
 	SetFloatScalability(TEXT("r.Shadow.RadiusThreshold"), Shadow.ShadowRadiusThreshold);
 	SetFloatScalability(TEXT("r.Shadow.CSM.TransitionScale"), Settings.ShadowLevel <= 1 ? 0.25f : 0.5f);
-	SetIntScalability(TEXT("r.AllowLandscapeShadows"), Settings.ShadowLevel <= 1 ? 0 : 1);
-	SetIntScalability(TEXT("r.CapsuleShadows"), ShadowIdx >= 2 ? 1 : 0);
+	SetIntScalability(TEXT("r.AllowLandscapeShadows"), (bLowRam || Settings.ShadowLevel <= 1) ? 0 : 1);
+	SetIntScalability(TEXT("r.CapsuleShadows"), (!bLowRam && ShadowIdx >= 2) ? 1 : 0);
 	SetIntScalability(TEXT("r.DistanceFieldShadowing"), 0);
 	SetIntScalability(TEXT("r.DistanceFieldAO"), 0);
 
-	const float ViewDistance = FMath::Clamp(Settings.ViewDistanceScale, 0.35f, 1.00f);
-	const int32 SkeletalLODBias = ViewDistance < 0.55f ? 2 : (ViewDistance < 0.80f ? 1 : 0);
+	const float ViewDistance = FMath::Clamp(Settings.ViewDistanceScale, 0.25f, 1.00f);
+	const int32 BaseSkeletalLODBias = ViewDistance < 0.55f ? 2 : (ViewDistance < 0.80f ? 1 : 0);
+	const int32 SkeletalLODBias = bLowRam ? FMath::Max(BaseSkeletalLODBias, 2) : BaseSkeletalLODBias;
 	SetFloatScalability(TEXT("r.ViewDistanceScale"), ViewDistance);
 	SetIntScalability(TEXT("r.SkeletalMeshLODBias"), SkeletalLODBias);
 
@@ -1183,13 +1477,37 @@ void ApplyGranularScalabilitySettings()
 
 	const FMobileDetailProfile& Detail = DetailProfiles[FMath::Clamp(Settings.DetailLevel, 0, int32(UE_ARRAY_COUNT(DetailProfiles)) - 1)];
 	SetIntScalability(TEXT("r.DetailMode"), Detail.DetailMode);
-	SetFloatScalability(TEXT("r.MipMapLODBias"), Detail.MipMapLODBias);
-	SetFloatScalability(TEXT("r.StaticMeshLODDistanceScale"), Detail.StaticMeshLODDistanceScale);
+	SetFloatScalability(TEXT("r.MipMapLODBias"), bLowRam ? 1.0f : Detail.MipMapLODBias);
+	SetFloatScalability(TEXT("r.StaticMeshLODDistanceScale"), bLowRam ? FMath::Max(Detail.StaticMeshLODDistanceScale, 2.0f) : Detail.StaticMeshLODDistanceScale);
 	SetFloatScalability(TEXT("r.LightMaxDrawDistanceScale"), Settings.DetailLevel == 0 ? 0.55f : (Settings.DetailLevel == 1 ? 0.70f : 0.85f));
 	SetFloatScalability(TEXT("r.MinScreenRadiusForLights"), Settings.DetailLevel == 0 ? 0.09f : (Settings.DetailLevel == 1 ? 0.07f : 0.05f));
 	SetFloatScalability(TEXT("r.Decal.FadeScreenSizeMult"), Settings.DetailLevel == 0 ? 1.5f : (Settings.DetailLevel == 1 ? 1.2f : 1.0f));
-	SetIntScalability(TEXT("r.Streaming.MipBias"), 0);
-	SetIntScalability(TEXT("r.MaxAnisotropy"), Settings.DetailLevel == 0 ? 2 : 4);
+	SetIntScalability(TEXT("r.Streaming.MipBias"), bLowRam ? 1 : 0);
+	SetFloatScalability(TEXT("r.Streaming.Boost"), bLowRam ? 0.85f : 1.0f);
+	SetIntScalability(TEXT("r.MaxAnisotropy"), (bLowRam || Settings.DetailLevel == 0) ? 2 : 4);
+}
+
+void ApplyViewDistanceCVars(UWorld* WorldHint = nullptr)
+{
+	UWorld* CheckWorld = WorldHint ? WorldHint : GWorld;
+	const bool bPlayableWorld = IsValid(CheckWorld) && CheckWorld->IsGameWorld() && !IsMenuOrLoadingWorld(CheckWorld);
+	float EffectiveCutoffMeters = 0.0f;
+	if ((!CheckWorld || bPlayableWorld) && Settings.QualityPreset != 3 && Settings.ViewDistanceScale < 0.99f)
+	{
+		const float T = FMath::Clamp((Settings.ViewDistanceScale - 0.25f) / 0.75f, 0.0f, 1.0f);
+		EffectiveCutoffMeters = FMath::Lerp(90.0f, 650.0f, FMath::Pow(T, 1.35f));
+	}
+	if (EffectiveCutoffMeters > 0.0f)
+	{
+		const float Ratio = 180.0f / EffectiveCutoffMeters;
+		SetFloatScalability(TEXT("foliage.MinimumScreenSize"), FMath::Clamp(0.014f * Ratio, 0.003f, 0.045f));
+		SetIntScalability(TEXT("r.LandscapeLODBias"), EffectiveCutoffMeters <= 250.0f ? 1 : 0);
+	}
+	else
+	{
+		SetFloatScalability(TEXT("foliage.MinimumScreenSize"), 0.000005f);
+		SetIntScalability(TEXT("r.LandscapeLODBias"), 0);
+	}
 }
 
 void EnforceSettings()
@@ -1205,6 +1523,7 @@ void EnforceSettings()
 		// and only enforce the hardware MSAA count + portal render target budget.
 		ApplyDisplayAndAA(false, false, true, false);
 	}
+	ApplyViewDistanceCVars();
 	ApplyDisplayScaleFactor();
 	ApplyCutoutSetting();
 	ApplyCameraAspectSettings();
@@ -1225,6 +1544,134 @@ void ApplyQualityPresetToSettings(int32 PresetIndex, FMobileGraphicsSettings& In
 	InOutSettings.DetailLevel = Preset.DetailLevel;
 }
 
+void ApplyAutoHardwareGraphicsDefaults(FMobileGraphicsSettings& InOutSettings)
+{
+	const FMobileDeviceHardwareInfo& Hw = GetMobileDeviceHardwareInfo();
+	const int32 RamTier = Hw.bEarlyInitialized ? Hw.RamTier : (DetectLowRamHardware() ? 0 : 1);
+	const int32 GpuTier = Hw.bRuntimeInitialized ? Hw.GpuTier : 1;
+
+	InOutSettings.AAMode = 0;
+	InOutSettings.MobileMSAA = 1;
+	InOutSettings.Brightness = 1.00f;
+	InOutSettings.bAutoExposure = false;
+	InOutSettings.DisplayScaleMode = 0;
+	InOutSettings.bExpandCutout = true;
+	InOutSettings.bUnlockAspectRatio = true;
+
+	if (RamTier == 0)
+	{
+		// <= 6 GB RAM: lightweight defaults to survive preLoad -> menu -> Untitled_1 cleanly.
+		ApplyQualityPresetToSettings(0, InOutSettings);
+		InOutSettings.RenderScale = 0.50f;
+		InOutSettings.ViewDistanceScale = 0.30f;
+		InOutSettings.PortalScale = 0.25f;
+		InOutSettings.TargetFPS = 30;
+	}
+	else if (RamTier >= 2 && GpuTier >= 2)
+	{
+		// 12+ GB RAM + flagship GPU: crisp Balanced defaults with 60 FPS cap.
+		ApplyQualityPresetToSettings(1, InOutSettings);
+		InOutSettings.RenderScale = 0.75f;
+		InOutSettings.ViewDistanceScale = 0.65f;
+		InOutSettings.PortalScale = 0.50f;
+		InOutSettings.TargetFPS = 60;
+	}
+	else if (GpuTier == 0)
+	{
+		// 8 GB RAM + budget GPU: smooth Minimum/light settings.
+		ApplyQualityPresetToSettings(0, InOutSettings);
+		InOutSettings.RenderScale = 0.55f;
+		InOutSettings.ViewDistanceScale = 0.40f;
+		InOutSettings.PortalScale = 0.35f;
+		InOutSettings.TargetFPS = 30;
+	}
+	else
+	{
+		// Standard 8 GB mid/high GPU: Balanced defaults.
+		ApplyQualityPresetToSettings(1, InOutSettings);
+		InOutSettings.PortalScale = 0.50f;
+		InOutSettings.TargetFPS = 30;
+	}
+}
+
+bool IsMobileLowRamDevice()
+{
+#if PLATFORM_ANDROID
+	return DetectLowRamHardware();
+#else
+	return false;
+#endif
+}
+
+bool IsMobileLowRamModeActive()
+{
+#if PLATFORM_ANDROID
+	return DetectLowRamHardware();
+#else
+	return false;
+#endif
+}
+
+void ApplyEarlyLowRamBootCVars()
+{
+#if PLATFORM_ANDROID
+	if (bEarlyLowRamBootApplied) { return; }
+	bEarlyLowRamBootApplied = true;
+
+	InitializeMobileDeviceDiagnosticsEarly();
+	bEarlyLowRamBootActive = DetectLowRamHardware();
+	const FMobileDeviceHardwareInfo& Hw = GetMobileDeviceHardwareInfo();
+	const uint64 TotalMiB = Hw.TotalRamMiB > 0 ? Hw.TotalRamMiB : (FPlatformMemory::GetConstants().TotalPhysical / (1024ULL * 1024ULL));
+
+	auto SetCodeInt = [](const TCHAR* Name, int32 Val)
+	{
+		if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+		{
+			if (!Var->TestFlags(ECVF_ReadOnly))
+			{
+				Var->Set(Val, ECVF_SetByCode);
+			}
+		}
+	};
+	auto SetCodeFloat = [](const TCHAR* Name, float Val)
+	{
+		if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+		{
+			if (!Var->TestFlags(ECVF_ReadOnly))
+			{
+				Var->Set(Val, ECVF_SetByCode);
+			}
+		}
+	};
+
+	// Peak-RAM reduction for ALL Android devices (before RHIInit & preLoad):
+	// 1) Lazy shader creation prevents eager allocation of ~3,100 VkShaderModules on preLoad/menu.
+	// 2) Start streaming pool compact during preLoad/menu; full pool is restored automatically in-game.
+	// 3) Shorter GC purge cycle prevents menu/propRenderer temporary garbage from piling up for 60s.
+	SetCodeInt(TEXT("r.CreateShadersOnLoad"), 0);
+	SetCodeInt(TEXT("r.ShaderPipelineCache.Enabled"), 0);
+	SetCodeInt(TEXT("r.Vulkan.DSetCacheTargetSetsPerPool"), 4096);
+	SetCodeInt(TEXT("r.Vulkan.EnableDefrag"), 1);
+	SetCodeInt(TEXT("fx.GPUSimulationTextureSizeX"), bEarlyLowRamBootActive ? 128 : 256);
+	SetCodeInt(TEXT("fx.GPUSimulationTextureSizeY"), bEarlyLowRamBootActive ? 128 : 256);
+	SetCodeInt(TEXT("r.Streaming.PoolSize"), bEarlyLowRamBootActive ? LowRamLoadingMenuTexturePoolMB : LoadingMenuTexturePoolMB);
+	SetCodeInt(TEXT("r.Streaming.MaxTempMemoryAllowed"), bEarlyLowRamBootActive ? 12 : 16);
+	SetCodeInt(TEXT("r.RenderTargetPoolMin"), 16);
+	SetCodeFloat(TEXT("gc.TimeBetweenPurgingPendingKillObjects"), bEarlyLowRamBootActive ? 15.0f : 20.0f);
+	if (bEarlyLowRamBootActive)
+	{
+		SetCodeInt(TEXT("r.Streaming.MipBias"), 1);
+	}
+
+	__android_log_print(ANDROID_LOG_INFO, "VotVMemory",
+		"MOBILE_AUTO_RAM_BOOT: lowRam=%d ramTier=%d totalMiB=%llu swapMiB=%llu bootPoolMiB=%d",
+		bEarlyLowRamBootActive ? 1 : 0, Hw.RamTier,
+		static_cast<unsigned long long>(TotalMiB),
+		static_cast<unsigned long long>(Hw.SwapTotalMiB),
+		bEarlyLowRamBootActive ? LowRamLoadingMenuTexturePoolMB : LoadingMenuTexturePoolMB);
+#endif
+}
+
 FIntPoint GetMobileNativeViewportSize()
 {
 	if (GEngine && GEngine->GameViewport && GEngine->GameViewport->Viewport)
@@ -1239,7 +1686,7 @@ FIntPoint GetMobileNativeViewportSize()
 }
 
 #if PLATFORM_ANDROID
-void SyncSettingsFromLiveCVars()
+void SyncSettingsFromLiveCVars(bool bAllowUpdateTargetFps = false)
 {
 	IConsoleManager& ConsoleMgr = IConsoleManager::Get();
 	if (IConsoleVariable* AeVar = ConsoleMgr.FindConsoleVariable(TEXT("r.EyeAdaptationQuality")))
@@ -1250,12 +1697,15 @@ void SyncSettingsFromLiveCVars()
 	{
 		Settings.RenderScale = FMath::Clamp(PctVar->GetFloat() / 100.0f, 0.45f, 1.00f);
 	}
-	if (IConsoleVariable* FpsVar = ConsoleMgr.FindConsoleVariable(TEXT("t.MaxFPS")))
+	if (bAllowUpdateTargetFps)
 	{
-		const int32 LiveFps = FMath::RoundToInt(FpsVar->GetFloat());
-		if (!bMenuOrPauseCapActive || LiveFps != FMath::Min(EffectiveTargetFPS(), 30))
+		int32 GameSavedFps = -1;
+		if (ReadGameSavedFps(nullptr, GameSavedFps) &&
+			(InitialGameFpsAtPanelOpen >= 0 && GameSavedFps != InitialGameFpsAtPanelOpen))
 		{
-			Settings.TargetFPS = NormalizeTargetFPS(LiveFps);
+			Settings.TargetFPS = NormalizeTargetFPS(GameSavedFps);
+			InitialGameFpsAtPanelOpen = GameSavedFps;
+			LastSeenGameFps = GameSavedFps;
 		}
 	}
 	if (IConsoleVariable* ShadowVar = ConsoleMgr.FindConsoleVariable(TEXT("r.ShadowQuality")))
@@ -1276,7 +1726,7 @@ void SyncSettingsFromLiveCVars()
 	}
 	if (IConsoleVariable* ViewVar = ConsoleMgr.FindConsoleVariable(TEXT("r.ViewDistanceScale")))
 	{
-		Settings.ViewDistanceScale = FMath::Clamp(ViewVar->GetFloat(), 0.35f, 1.00f);
+		Settings.ViewDistanceScale = FMath::Clamp(ViewVar->GetFloat(), 0.25f, 1.00f);
 	}
 	if (IConsoleVariable* SgFoliage = ConsoleMgr.FindConsoleVariable(TEXT("sg.FoliageQuality")))
 	{
@@ -1327,7 +1777,7 @@ void ApplyMobileGraphicsSettings(const FMobileGraphicsSettings& Requested)
 	Settings.MobileMSAA = AAModeToMobileMSAA(Settings.AAMode);
 	Settings.QualityPreset = FMath::Clamp(Requested.QualityPreset, 0, 4);
 	Settings.ShadowLevel = FMath::Clamp(Requested.ShadowLevel, 0, 3);
-	Settings.ViewDistanceScale = FMath::Clamp(Requested.ViewDistanceScale, 0.35f, 1.00f);
+	Settings.ViewDistanceScale = FMath::Clamp(Requested.ViewDistanceScale, 0.25f, 1.00f);
 	Settings.FoliageLevel = FMath::Clamp(Requested.FoliageLevel, 0, 3);
 	Settings.EffectsLevel = FMath::Clamp(Requested.EffectsLevel, 0, 2);
 	Settings.DetailLevel = FMath::Clamp(Requested.DetailLevel, 0, 2);
@@ -1336,10 +1786,12 @@ void ApplyMobileGraphicsSettings(const FMobileGraphicsSettings& Requested)
 	Settings.DisplayScaleMode = FMath::Clamp(Requested.DisplayScaleMode, 0, 3);
 	Settings.bExpandCutout = Requested.bExpandCutout;
 	Settings.bUnlockAspectRatio = Requested.bUnlockAspectRatio;
+	Settings.PerfOverlayMode = FMath::Clamp(Requested.PerfOverlayMode, 0, 2);
 #if PLATFORM_ANDROID
 	check(IsInGameThread());
 	UpdateSustained30();
 	SaveMobileGraphicsSettingsToConfig();
+	UpdateMobileStreamingBudget(false, false, FPlatformMemory::GetStats().AvailablePhysical, TEXT("ApplyMobileGraphicsSettings"));
 	for (auto It = PortalTargets.CreateIterator(); It; ++It)
 	{
 		UTextureRenderTarget2D* Target = It.Value().Target.Get();
@@ -1366,17 +1818,24 @@ void ApplyMobileGraphicsSettings(const FMobileGraphicsSettings& Requested)
 		{
 			SetIntScalability(TEXT("r.EyeAdaptationQuality"), Settings.bAutoExposure ? 2 : 0);
 		}
+		ApplyViewDistanceCVars();
 		ApplyDisplayScaleFactor();
 		ApplyCutoutSetting();
 		ApplyCameraAspectSettings();
 	}
 	SyncBrightnessWithGameWorld(nullptr, true);
+	WriteGameSavedFps(nullptr, Settings.TargetFPS);
+	if (bSettingsPanelOpen)
+	{
+		InitialGameFpsAtPanelOpen = Settings.TargetFPS;
+	}
 	ApplyBrightnessSettings();
 #if UE_BUILD_SHIPPING
 	__android_log_print(ANDROID_LOG_INFO, "VotVDisplay",
-		"MOBILE_GRAPHICS_APPLIED: preset=%d dispMode=%d cutout=%d unlockAspect=%d scene=%d%% fps=%d",
+		"MOBILE_GRAPHICS_APPLIED: preset=%d dispMode=%d cutout=%d unlockAspect=%d scene=%d%% fps=%d viewDist=%d%%",
 		Settings.QualityPreset, Settings.DisplayScaleMode, Settings.bExpandCutout ? 1 : 0,
-		Settings.bUnlockAspectRatio ? 1 : 0, FMath::RoundToInt(Settings.RenderScale * 100), Settings.TargetFPS);
+		Settings.bUnlockAspectRatio ? 1 : 0, FMath::RoundToInt(Settings.RenderScale * 100), Settings.TargetFPS,
+		FMath::RoundToInt(Settings.ViewDistanceScale * 100));
 #endif
 	UE_LOG(LogTemp, Display, TEXT("MOBILE_GRAPHICS_APPLIED: preset=%d dispMode=%d cutout=%d unlockAspect=%d scene=%d%% portal=%d%% fps=%d aaMode=%d msaa=%dx shadow=%d viewDist=%d%% foliage=%d effects=%d detail=%d brightness=%.2f trackedPortalTargets=%d"),
 		Settings.QualityPreset, Settings.DisplayScaleMode, Settings.bExpandCutout ? 1 : 0, Settings.bUnlockAspectRatio ? 1 : 0,
@@ -1391,6 +1850,8 @@ void InitializeMobileGraphicsBudget()
 {
 #if PLATFORM_ANDROID
 	InitializeMobileCookedMaterialQuality();
+	SetIntScalability(TEXT("a.SupportNonVSyncMultipleFrameRates"), 1);
+	SetIntScalability(TEXT("r.Vulkan.CPURenderthreadFramePacer"), 0);
 	ConsoleCommandFunction = UKismetSystemLibrary::StaticClass()->FindFunctionByName(TEXT("ExecuteConsoleCommand"));
 	if (ConsoleCommandFunction && ConsoleCommandFunction->HasAnyFunctionFlags(FUNC_Native) &&
 		ConsoleCommandFunction->GetNativeFunc() && ConsoleCommandFunction->NumParms == 3 &&
@@ -1406,18 +1867,19 @@ void InitializeMobileGraphicsBudget()
 		UE_LOG(LogTemp, Error, TEXT("MOBILE_MATERIAL_QUALITY_BRIDGE_UNAVAILABLE: original console contract retained"));
 	}
 	int32 LoadedVersion = 0;
+	bool bLoadedAny = false;
 	if (GConfig && !GGameUserSettingsIni.IsEmpty())
 	{
-		GConfig->GetInt(Section, TEXT("BudgetVersion"), LoadedVersion, GGameUserSettingsIni);
-		GConfig->GetFloat(Section, TEXT("RenderScale"), Settings.RenderScale, GGameUserSettingsIni);
+		bLoadedAny |= GConfig->GetInt(Section, TEXT("BudgetVersion"), LoadedVersion, GGameUserSettingsIni);
+		bLoadedAny |= GConfig->GetFloat(Section, TEXT("RenderScale"), Settings.RenderScale, GGameUserSettingsIni);
 		GConfig->GetFloat(Section, TEXT("PortalScale"), Settings.PortalScale, GGameUserSettingsIni);
-		GConfig->GetInt(Section, TEXT("TargetFPS"), Settings.TargetFPS, GGameUserSettingsIni);
+		bLoadedAny |= GConfig->GetInt(Section, TEXT("TargetFPS"), Settings.TargetFPS, GGameUserSettingsIni);
 		GConfig->GetInt(Section, TEXT("MobileMSAA"), Settings.MobileMSAA, GGameUserSettingsIni);
 		if (!GConfig->GetInt(Section, TEXT("AAMode"), Settings.AAMode, GGameUserSettingsIni))
 		{
 			Settings.AAMode = MobileMSAAToAAMode(Settings.MobileMSAA);
 		}
-		GConfig->GetInt(Section, TEXT("QualityPreset"), Settings.QualityPreset, GGameUserSettingsIni);
+		bLoadedAny |= GConfig->GetInt(Section, TEXT("QualityPreset"), Settings.QualityPreset, GGameUserSettingsIni);
 		GConfig->GetInt(Section, TEXT("ShadowLevel"), Settings.ShadowLevel, GGameUserSettingsIni);
 		GConfig->GetFloat(Section, TEXT("ViewDistanceScale"), Settings.ViewDistanceScale, GGameUserSettingsIni);
 		GConfig->GetInt(Section, TEXT("FoliageLevel"), Settings.FoliageLevel, GGameUserSettingsIni);
@@ -1428,11 +1890,69 @@ void InitializeMobileGraphicsBudget()
 		GConfig->GetInt(Section, TEXT("DisplayScaleMode"), Settings.DisplayScaleMode, GGameUserSettingsIni);
 		GConfig->GetBool(Section, TEXT("ExpandCutout"), Settings.bExpandCutout, GGameUserSettingsIni);
 		GConfig->GetBool(Section, TEXT("UnlockAspectRatio"), Settings.bUnlockAspectRatio, GGameUserSettingsIni);
+		GConfig->GetInt(Section, TEXT("PerfOverlayMode"), Settings.PerfOverlayMode, GGameUserSettingsIni);
 	}
-	Settings.QualityPreset = FMath::Clamp(Settings.QualityPreset, 0, 4);
-	if (LoadedVersion < CurrentBudgetVersion)
+
+	// Dedicated atomic config survives GameUserSettings.ini overwrites and unexpected app kills.
+	FString DedicatedPath = GetDedicatedGraphicsConfigPath();
+	if (!FPaths::FileExists(DedicatedPath) && FPaths::FileExists(DedicatedPath + TEXT(".previous")))
 	{
-		// Pre-v6 builds forced QualityPreset=3 on every Apply, leaving devices at 100% render scale.
+		DedicatedPath += TEXT(".previous");
+		UE_LOG(LogTemp, Warning, TEXT("MOBILE_GRAPHICS_SETTINGS_RECOVERY: reading backup path=%s"), *DedicatedPath);
+	}
+	if (FPaths::FileExists(DedicatedPath))
+	{
+		TArray<FString> FileLines;
+		if (FFileHelper::LoadFileToStringArray(FileLines, *DedicatedPath))
+		{
+			bool bHasDedicatedAAMode = false;
+			for (const FString& RawLine : FileLines)
+			{
+				FString Line = RawLine;
+				Line.TrimStartAndEndInline();
+				if (Line.IsEmpty() || Line.StartsWith(TEXT("#")) || Line.StartsWith(TEXT(";")) || Line.StartsWith(TEXT("[")))
+				{
+					continue;
+				}
+				FString Key, Value;
+				if (!Line.Split(TEXT("="), &Key, &Value)) { continue; }
+				Key.TrimStartAndEndInline();
+				Value.TrimStartAndEndInline();
+				bLoadedAny = true;
+
+				if (Key.Equals(TEXT("BudgetVersion"), ESearchCase::IgnoreCase)) { LoadedVersion = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("RenderScale"), ESearchCase::IgnoreCase)) { Settings.RenderScale = FCString::Atof(*Value); }
+				else if (Key.Equals(TEXT("PortalScale"), ESearchCase::IgnoreCase)) { Settings.PortalScale = FCString::Atof(*Value); }
+				else if (Key.Equals(TEXT("TargetFPS"), ESearchCase::IgnoreCase)) { Settings.TargetFPS = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("MobileMSAA"), ESearchCase::IgnoreCase)) { Settings.MobileMSAA = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("AAMode"), ESearchCase::IgnoreCase)) { Settings.AAMode = FCString::Atoi(*Value); bHasDedicatedAAMode = true; }
+				else if (Key.Equals(TEXT("QualityPreset"), ESearchCase::IgnoreCase)) { Settings.QualityPreset = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("ShadowLevel"), ESearchCase::IgnoreCase)) { Settings.ShadowLevel = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("ViewDistanceScale"), ESearchCase::IgnoreCase)) { Settings.ViewDistanceScale = FCString::Atof(*Value); }
+				else if (Key.Equals(TEXT("FoliageLevel"), ESearchCase::IgnoreCase)) { Settings.FoliageLevel = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("EffectsLevel"), ESearchCase::IgnoreCase)) { Settings.EffectsLevel = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("DetailLevel"), ESearchCase::IgnoreCase)) { Settings.DetailLevel = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("Brightness"), ESearchCase::IgnoreCase)) { Settings.Brightness = FCString::Atof(*Value); }
+				else if (Key.Equals(TEXT("AutoExposure"), ESearchCase::IgnoreCase)) { Settings.bAutoExposure = Value.ToBool() || Value == TEXT("1"); }
+				else if (Key.Equals(TEXT("DisplayScaleMode"), ESearchCase::IgnoreCase)) { Settings.DisplayScaleMode = FCString::Atoi(*Value); }
+				else if (Key.Equals(TEXT("ExpandCutout"), ESearchCase::IgnoreCase)) { Settings.bExpandCutout = Value.ToBool() || Value == TEXT("1"); }
+				else if (Key.Equals(TEXT("UnlockAspectRatio"), ESearchCase::IgnoreCase)) { Settings.bUnlockAspectRatio = Value.ToBool() || Value == TEXT("1"); }
+				else if (Key.Equals(TEXT("PerfOverlayMode"), ESearchCase::IgnoreCase)) { Settings.PerfOverlayMode = FMath::Clamp(FCString::Atoi(*Value), 0, 2); }
+			}
+			if (!bHasDedicatedAAMode)
+			{
+				Settings.AAMode = MobileMSAAToAAMode(Settings.MobileMSAA);
+			}
+			UE_LOG(LogTemp, Display, TEXT("MOBILE_GRAPHICS_SETTINGS_LOADED: path=%s ver=%d preset=%d fps=%d viewDist=%d%%"),
+				*DedicatedPath, LoadedVersion, Settings.QualityPreset, Settings.TargetFPS,
+				FMath::RoundToInt(Settings.ViewDistanceScale * 100));
+		}
+	}
+
+	Settings.QualityPreset = FMath::Clamp(Settings.QualityPreset, 0, 4);
+	if (bLoadedAny && LoadedVersion > 0 && LoadedVersion < CurrentBudgetVersion)
+	{
+		// Only migrate truly ancient pre-v8 configs; never wipe user-chosen presets/FPS on updates.
 		if (LoadedVersion < 6 && Settings.QualityPreset == 3)
 		{
 			Settings.QualityPreset = 1;
@@ -1445,10 +1965,10 @@ void InitializeMobileGraphicsBudget()
 		{
 			ApplyQualityPresetToSettings(1, Settings);
 		}
-		else if (Settings.QualityPreset <= 2)
-		{
-			ApplyQualityPresetToSettings(Settings.QualityPreset, Settings);
-		}
+	}
+	else if (!bLoadedAny)
+	{
+		ApplyAutoHardwareGraphicsDefaults(Settings);
 	}
 	ApplyMobileGraphicsSettings(Settings);
 	CreateFunction = UKismetRenderingLibrary::StaticClass()->FindFunctionByName(TEXT("CreateRenderTarget2D"));
@@ -1482,8 +2002,12 @@ void EnforceMobileCameraAspect()
 void UpdateMobileStreamingBudget(bool bInBackground, bool bDuringMapLoad, uint64 AvailablePhysical, const TCHAR* Reason)
 {
 #if PLATFORM_ANDROID
+	const bool bLowRam = IsMobileLowRamModeActive();
+	const int32 RamTier = GetMobileDeviceHardwareInfo().RamTier;
+	const bool bMenuOrLoading = bDuringMapLoad || bMapLoadInProgress || IsMenuOrLoadingWorld(GWorld);
 	const uint64 AvailableMB = AvailablePhysical / (1024ULL * 1024ULL);
-	const uint64 LowMemoryThresholdMB = bDuringMapLoad ? 650 : 560;
+	const uint64 LowMemoryThresholdMB = bLowRam ? (bDuringMapLoad ? 560 : 480) : (bDuringMapLoad ? 650 : 560);
+	const uint64 RecoveryThresholdMB = bLowRam ? 680 : 760;
 	const double Now = FPlatformTime::Seconds();
 	const bool bPressureWasActive = bLowMemoryTexturePool;
 	if (!CVarMobileMemoryPressureBudget.GetValueOnGameThread())
@@ -1496,7 +2020,7 @@ void UpdateMobileStreamingBudget(bool bInBackground, bool bDuringMapLoad, uint64
 		bLowMemoryTexturePool = true;
 		TexturePoolRecoverySince = -1.0;
 	}
-	else if (bLowMemoryTexturePool && !bInBackground && !bDuringMapLoad && AvailableMB >= 760)
+	else if (bLowMemoryTexturePool && !bInBackground && !bDuringMapLoad && AvailableMB >= RecoveryThresholdMB)
 	{
 		if (TexturePoolRecoverySince < 0.0) { TexturePoolRecoverySince = Now; }
 		if (Now - TexturePoolRecoverySince >= 10.0) { bLowMemoryTexturePool = false; }
@@ -1506,9 +2030,13 @@ void UpdateMobileStreamingBudget(bool bInBackground, bool bDuringMapLoad, uint64
 		TexturePoolRecoverySince = -1.0;
 	}
 
-	TexturePoolLimitMB = bInBackground ? BackgroundTexturePoolMB :
-		(bLowMemoryTexturePool ? LowMemoryTexturePoolMB : NormalTexturePoolMB);
-	TextureUploadLimitMB = bInBackground ? 16 : 24;
+	const int32 ActiveNormalPool = bLowRam ? LowRamNormalTexturePoolMB : (RamTier >= 2 ? HighRamTexturePoolMB : NormalTexturePoolMB);
+	const int32 ActiveLowPool = bLowRam ? LowRamPressureTexturePoolMB : (RamTier >= 2 ? HighRamPressureTexturePoolMB : LowMemoryTexturePoolMB);
+	const int32 ActiveBgPool = bLowRam ? LowRamBackgroundTexturePoolMB : (RamTier >= 2 ? HighRamBackgroundTexturePoolMB : BackgroundTexturePoolMB);
+	const int32 ActiveMenuLoadPool = bLowRam ? LowRamLoadingMenuTexturePoolMB : LoadingMenuTexturePoolMB;
+	TexturePoolLimitMB = bInBackground ? ActiveBgPool :
+		(bMenuOrLoading ? ActiveMenuLoadPool : (bLowMemoryTexturePool ? ActiveLowPool : ActiveNormalPool));
+	TextureUploadLimitMB = (bInBackground || bMenuOrLoading || bLowRam) ? 12 : 20;
 	if (!bInBackground)
 	{
 		SetIntScalability(TEXT("r.Streaming.PoolSize"), TexturePoolLimitMB);
@@ -1556,35 +2084,47 @@ void NotifyGameGraphicsApplied()
 {
 #if PLATFORM_ANDROID
 	bAwaitingPostLoadSync = false;
+	NativeFpsApplyWindowUntil = FPlatformTime::Seconds() + 0.60;
 	SyncBrightnessWithGameWorld(nullptr, false);
-	// Respect the player's Apply click in VotV's built-in settings menu instead of reverting their changes
-	// 0.35s later! Release ECVF_SetByConsole overrides so the game's Blueprint Apply commands take effect,
-	// then adopt the resulting live CVars into Settings (QualityPreset=3: FollowGame).
-	if (Settings.QualityPreset != 3)
+	// VotV shares one button_apply across Audio, Language, Controls, and Video tabs.
+	// Only adopt desktop CVars when the user explicitly chose QualityPreset=3 (FollowGame);
+	// otherwise keep the player's Mobile graphics preset/custom settings intact and re-enforce
+	// them after the game's Blueprint Apply finishes so Audio/Language changes never reset graphics.
+	if (Settings.QualityPreset == 3)
 	{
-		ReleaseScalabilityOverridesToScalability();
-		Settings.QualityPreset = 3;
-	}
-	ClearPostProcessScreenPercentageOverrides();
-	SyncSettingsFromLiveCVars();
-	ClampStreamingPoolNow();
-	SaveMobileGraphicsSettingsToConfig();
-	ApplyBrightnessSettings();
-	bPendingGameApplySync = true;
-	bPendingMobileReenforce = false;
-	GameApplySyncDeadline = FPlatformTime::Seconds() + 0.35;
-	if (bMenuOrPauseCapActive)
-	{
+		ClearPostProcessScreenPercentageOverrides();
+		SyncSettingsFromLiveCVars(true);
+		ClampStreamingPoolNow();
+		SaveMobileGraphicsSettingsToConfig();
+		ApplyBrightnessSettings();
+		bPendingGameApplySync = true;
+		bPendingMobileReenforce = false;
+		GameApplySyncDeadline = FPlatformTime::Seconds() + 0.35;
 		ApplyDisplayAndAA(false, true, false, false);
+		UE_LOG(LogTemp, Display, TEXT("MOBILE_GRAPHICS_GAME_APPLY: adopted preset=3 (FollowGame) scene=%d%% fps=%d shadow=%d viewDist=%d%% foliage=%d effects=%d detail=%d brightness=%.2f"),
+			FMath::RoundToInt(Settings.RenderScale * 100), Settings.TargetFPS,
+			Settings.ShadowLevel, FMath::RoundToInt(Settings.ViewDistanceScale * 100),
+			Settings.FoliageLevel, Settings.EffectsLevel, Settings.DetailLevel, Settings.Brightness);
 	}
 	else
 	{
-		ApplyRequestedFramePace();
+		int32 GameSavedFps = -1;
+		if (ReadGameSavedFps(nullptr, GameSavedFps) &&
+			(InitialGameFpsAtPanelOpen >= 0 && GameSavedFps != InitialGameFpsAtPanelOpen))
+		{
+			Settings.TargetFPS = NormalizeTargetFPS(GameSavedFps);
+			InitialGameFpsAtPanelOpen = GameSavedFps;
+			LastSeenGameFps = GameSavedFps;
+		}
+		SaveMobileGraphicsSettingsToConfig();
+		ApplyBrightnessSettings();
+		bPendingGameApplySync = false;
+		bPendingMobileReenforce = true;
+		MobileReenforceDeadline = FPlatformTime::Seconds() + 0.35;
+		UE_LOG(LogTemp, Display, TEXT("MOBILE_GRAPHICS_GAME_APPLY: preserved mobile preset=%d scene=%d%% fps=%d viewDist=%d%%"),
+			Settings.QualityPreset, FMath::RoundToInt(Settings.RenderScale * 100), Settings.TargetFPS,
+			FMath::RoundToInt(Settings.ViewDistanceScale * 100));
 	}
-	UE_LOG(LogTemp, Display, TEXT("MOBILE_GRAPHICS_GAME_APPLY: adopted preset=3 (FollowGame) scene=%d%% fps=%d shadow=%d viewDist=%d%% foliage=%d effects=%d detail=%d brightness=%.2f"),
-		FMath::RoundToInt(Settings.RenderScale * 100), Settings.TargetFPS,
-		Settings.ShadowLevel, FMath::RoundToInt(Settings.ViewDistanceScale * 100),
-		Settings.FoliageLevel, Settings.EffectsLevel, Settings.DetailLevel, Settings.Brightness);
 #endif
 }
 
@@ -1596,9 +2136,22 @@ void SetMobileSettingsPanelVisible(bool bVisible)
 	if (bVisible)
 	{
 		bAwaitingPostLoadSync = false;
-		if (!bWasOpen && Settings.QualityPreset == 3)
+		if (!bWasOpen)
 		{
-			SyncSettingsFromLiveCVars();
+			int32 GameFps = -1;
+			InitialGameFpsAtPanelOpen = ReadGameSavedFps(nullptr, GameFps) ? GameFps : -1;
+			if (Settings.QualityPreset == 3)
+			{
+				SyncSettingsFromLiveCVars(false);
+			}
+		}
+	}
+	else
+	{
+		InitialGameFpsAtPanelOpen = -1;
+		if (bPendingGraphicsConfigDiskFlush)
+		{
+			FlushMobileGraphicsSettingsToDiskNow();
 		}
 	}
 #endif
@@ -1618,6 +2171,10 @@ void TickMobileGraphicsBudget(UWorld* World)
 			int32(bMenuOrPauseCapActive), EffectiveAppliedFPS(), Settings.TargetFPS, *GetPathNameSafe(World));
 	}
 	const double Now = FPlatformTime::Seconds();
+	if (bPendingGraphicsConfigDiskFlush && Now >= NextGraphicsConfigFlushSec)
+	{
+		FlushMobileGraphicsSettingsToDiskNow();
+	}
 	static double NextDriftCheck = 0.0;
 	if (bAwaitingPostLoadSync && Now > PostLoadSyncDeadline)
 	{
@@ -1627,18 +2184,16 @@ void TickMobileGraphicsBudget(UWorld* World)
 	{
 		bPendingGameApplySync = false;
 		SyncBrightnessWithGameWorld(World, false);
-		SyncSettingsFromLiveCVars();
+		SyncSettingsFromLiveCVars(true);
+		WriteGameSavedFps(World, Settings.TargetFPS);
+		if (bSettingsPanelOpen)
+		{
+			InitialGameFpsAtPanelOpen = Settings.TargetFPS;
+		}
 		ClampStreamingPoolNow();
 		ApplyBrightnessSettings(World);
 		SaveMobileGraphicsSettingsToConfig();
-		if (bMenuOrPauseCapActive)
-		{
-			ApplyDisplayAndAA(false, true, false, false);
-		}
-		else
-		{
-			ApplyRequestedFramePace();
-		}
+		ApplyDisplayAndAA(false, true, false, false);
 		UE_LOG(LogTemp, Display, TEXT("MOBILE_GRAPHICS_GAME_APPLY_SYNCED: preset=3 scene=%d%% fps=%d shadow=%d viewDist=%d%% foliage=%d effects=%d detail=%d brightness=%.2f"),
 			FMath::RoundToInt(Settings.RenderScale * 100), Settings.TargetFPS,
 			Settings.ShadowLevel, FMath::RoundToInt(Settings.ViewDistanceScale * 100),
@@ -1653,7 +2208,18 @@ void TickMobileGraphicsBudget(UWorld* World)
 		ApplyBrightnessSettings(World);
 		SaveMobileGraphicsSettingsToConfig();
 	}
-	if (Settings.QualityPreset != 3 && !bSettingsPanelOpen && (Now >= NextDriftCheck))
+	if (Now >= NextDriftCheck && !bSettingsPanelOpen && Settings.QualityPreset == 3)
+	{
+		NextDriftCheck = Now + 0.5;
+		if (IConsoleVariable* MaxFps = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS")))
+		{
+			if (!FMath::IsNearlyEqual(MaxFps->GetFloat(), float(EffectiveAppliedFPS()), 0.5f))
+			{
+				ApplyDisplayAndAA(false, true, false, false);
+			}
+		}
+	}
+	else if (Settings.QualityPreset != 3 && !bSettingsPanelOpen && (Now >= NextDriftCheck))
 	{
 		NextDriftCheck = Now + 0.5;
 		{
@@ -1713,6 +2279,7 @@ void TickMobileGraphicsBudget(UWorld* World)
 	if (Now < NextPeriodicCheck) { return; }
 	NextPeriodicCheck = Now + 1.0;
 	ApplyRequestedFramePace();
+	ApplyViewDistanceCVars(World);
 	if (LastSeenGameGamma < 0.0f)
 	{
 		SyncBrightnessWithGameWorld(World, false);
@@ -1762,6 +2329,10 @@ void TickMobileGraphicsBudget(UWorld* World)
 void ShutdownMobileGraphicsBudget()
 {
 #if PLATFORM_ANDROID
+	if (bPendingGraphicsConfigDiskFlush)
+	{
+		FlushMobileGraphicsSettingsToDiskNow();
+	}
 	if (CreateFunction && OriginalCreate) { CreateFunction->SetNativeFunc(OriginalCreate); }
 	if (ConsoleCommandFunction && OriginalConsoleCommand && ConsoleCommandFunction->GetNativeFunc() == &ConsoleCommandThunk)
 	{
@@ -1778,6 +2349,7 @@ void ShutdownMobileGraphicsBudget()
 	LoggedViewExtTargets.Empty();
 	AspectViewExtension.Reset();
 	AppliedCutoutState = -1;
+	AppliedWindowRefreshFps = 0;
 #endif
 }
 
@@ -1826,22 +2398,32 @@ void InitializeMobileCookedMaterialQuality()
 int32 GetMobileGraphicsFramePace()
 {
 #if PLATFORM_ANDROID
-	// Do not report the temporary 30 FPS menu/pause cap as the hardware frame pace in Settings UI.
-	if (bMenuOrPauseCapActive)
+	const int32 Target = EffectiveTargetFPS();
+	int32 Pace = AppliedFramePace;
+	if (Pace <= 0 && GIsRHIInitialized && FPlatformRHIFramePacer::IsEnabled())
 	{
-		const int32 Target = EffectiveTargetFPS();
-		if (GIsRHIInitialized && FPlatformRHIFramePacer::IsEnabled())
+		if (FPlatformRHIFramePacer::SupportsFramePace(Target))
 		{
-			if (FPlatformRHIFramePacer::SupportsFramePace(Target)) { return Target; }
-			const int32 Fallbacks[] = {120, 90, 60, 45, 40, 30, 24, 20, 15, 10, 5, 1};
-			for (int32 Pace : Fallbacks)
+			Pace = Target;
+		}
+		else
+		{
+			const int32 Fallbacks[] = {144, 120, 119, 90, 89, 60, 59, 45, 40, 30, 24, 20, 15, 10, 5, 1};
+			for (int32 Candidate : Fallbacks)
 			{
-				if (Pace <= Target && FPlatformRHIFramePacer::SupportsFramePace(Pace)) { return Pace; }
+				if (Candidate <= Target && FPlatformRHIFramePacer::SupportsFramePace(Candidate))
+				{
+					Pace = Candidate;
+					break;
+				}
 			}
 		}
+	}
+	if (Pace > 0 && Pace == Target - 1 && (Target == 120 || Target == 90 || Target == 60))
+	{
 		return Target;
 	}
-	return AppliedFramePace;
+	return Pace > 0 ? Pace : Target;
 #else
 	return 0;
 #endif
@@ -1851,6 +2433,7 @@ void ResetMobileGraphicsFramePace()
 {
 #if PLATFORM_ANDROID
 	RequestedFramePace = 0;
+	AppliedWindowRefreshFps = 0;
 #endif
 }
 

@@ -1,4 +1,5 @@
 #include "MobileTouchInput.h"
+#include "MobileDeviceDiagnostics.h"
 #include "MobileLocalization.h"
 #include "VotV_Mobile.h"
 #include "MobileSettingsHook.h"
@@ -42,7 +43,8 @@
 namespace
 {
 const TCHAR* SettingsSection = TEXT("VotVMobile.TouchAndHUD");
-constexpr int32 CurrentLayoutVersion = 5;
+constexpr int32 CurrentLayoutVersion = 6;
+constexpr float DefaultHudScale = 1.15f;
 bool GLayoutEditingActive = false;
 
 struct FLegacyAnchorEntry
@@ -205,13 +207,20 @@ void FMobileTouchInput::LoadSettings()
 		GConfig->GetFloat(SettingsSection, TEXT("WheelRate"), WheelRate, GGameUserSettingsIni);
 		GConfig->GetBool(SettingsSection, TEXT("InvertLookY"), bInvertLookY, GGameUserSettingsIni);
 		GConfig->GetBool(SettingsSection, TEXT("ShowExtraActions"), bShowExtraActions, GGameUserSettingsIni);
+		GConfig->GetBool(SettingsSection, TEXT("ToggleCrouch"), bToggleCrouch, GGameUserSettingsIni);
+		GConfig->GetBool(SettingsSection, TEXT("ToggleZoom"), bToggleZoom, GGameUserSettingsIni);
+		GConfig->GetBool(SettingsSection, TEXT("AutoAtvUi"), bAutoAtvUi, GGameUserSettingsIni);
 
 		int32 LayoutVersion = 0;
 		GConfig->GetInt(SettingsSection, TEXT("LayoutVersion"), LayoutVersion, GGameUserSettingsIni);
-		if (LayoutVersion < CurrentLayoutVersion)
+		if (LayoutVersion < 4)
 		{
 			// v3 stored unused ShowExtraActions=True; start clean with extras hidden unless enabled in v4+.
 			bShowExtraActions = false;
+		}
+		if (LayoutVersion < 6 && FMath::IsNearlyEqual(HudScale, 1.0f, 0.005f))
+		{
+			HudScale = DefaultHudScale;
 		}
 		for (FActionButton& Button : ActionButtons)
 		{
@@ -319,6 +328,18 @@ void FMobileTouchInput::LoadSettings()
 				{
 					bShowExtraActions = Value.ToBool() || Value == TEXT("1");
 				}
+				else if (Key.Equals(TEXT("bToggleCrouch"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("ToggleCrouch"), ESearchCase::IgnoreCase))
+				{
+					bToggleCrouch = Value.ToBool() || Value == TEXT("1");
+				}
+				else if (Key.Equals(TEXT("bToggleZoom"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("ToggleZoom"), ESearchCase::IgnoreCase))
+				{
+					bToggleZoom = Value.ToBool() || Value == TEXT("1");
+				}
+				else if (Key.Equals(TEXT("bAutoAtvUi"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("AutoAtvUi"), ESearchCase::IgnoreCase))
+				{
+					bAutoAtvUi = Value.ToBool() || Value == TEXT("1");
+				}
 				else
 				{
 					FString ButtonName = Key;
@@ -344,9 +365,16 @@ void FMobileTouchInput::LoadSettings()
 					}
 				}
 			}
-			if (CfgLayoutVersion < CurrentLayoutVersion)
+			if (CfgLayoutVersion < 4)
 			{
 				bShowExtraActions = false;
+			}
+			if (CfgLayoutVersion < 6 && FMath::IsNearlyEqual(HudScale, 1.0f, 0.005f))
+			{
+				HudScale = DefaultHudScale;
+			}
+			if (CfgLayoutVersion < CurrentLayoutVersion)
+			{
 				for (FActionButton& Button : ActionButtons)
 				{
 					if (CfgLoadedButtons.Contains(Button.LayoutName))
@@ -394,6 +422,9 @@ void FMobileTouchInput::SaveSettings()
 		GConfig->SetFloat(SettingsSection, TEXT("WheelRate"), WheelRate, GGameUserSettingsIni);
 		GConfig->SetBool(SettingsSection, TEXT("InvertLookY"), bInvertLookY, GGameUserSettingsIni);
 		GConfig->SetBool(SettingsSection, TEXT("ShowExtraActions"), bShowExtraActions, GGameUserSettingsIni);
+		GConfig->SetBool(SettingsSection, TEXT("ToggleCrouch"), bToggleCrouch, GGameUserSettingsIni);
+		GConfig->SetBool(SettingsSection, TEXT("ToggleZoom"), bToggleZoom, GGameUserSettingsIni);
+		GConfig->SetBool(SettingsSection, TEXT("AutoAtvUi"), bAutoAtvUi, GGameUserSettingsIni);
 		GConfig->SetInt(SettingsSection, TEXT("LayoutVersion"), CurrentLayoutVersion, GGameUserSettingsIni);
 		for (const FActionButton& Button : ActionButtons)
 		{
@@ -419,6 +450,9 @@ void FMobileTouchInput::SaveSettings()
 	Lines.Add(FString::Printf(TEXT("WheelRate=%.4f"), WheelRate));
 	Lines.Add(FString::Printf(TEXT("bInvertLookY=%d"), bInvertLookY ? 1 : 0));
 	Lines.Add(FString::Printf(TEXT("bShowExtraActions=%d"), bShowExtraActions ? 1 : 0));
+	Lines.Add(FString::Printf(TEXT("bToggleCrouch=%d"), bToggleCrouch ? 1 : 0));
+	Lines.Add(FString::Printf(TEXT("bToggleZoom=%d"), bToggleZoom ? 1 : 0));
+	Lines.Add(FString::Printf(TEXT("bAutoAtvUi=%d"), bAutoAtvUi ? 1 : 0));
 	for (const FActionButton& Button : ActionButtons)
 	{
 		Lines.Add(FString::Printf(TEXT("Pos_%s=%.4f,%.4f"), *Button.LayoutName, Button.Anchor.X, Button.Anchor.Y));
@@ -432,7 +466,8 @@ void FMobileTouchInput::SaveSettings()
 
 void FMobileTouchInput::ResetSettings()
 {
-	HudScale = ButtonScale = MovementScale = LookSensitivity = 1.0f;
+	HudScale = DefaultHudScale;
+	ButtonScale = MovementScale = LookSensitivity = 1.0f;
 	ButtonOpacity = 0.56f;
 	JoystickDeadZone = 0.15f;
 	JoystickOpacity = 0.65f;
@@ -443,6 +478,11 @@ void FMobileTouchInput::ResetSettings()
 	WheelRate = 5.0f;
 	bInvertLookY = false;
 	bShowExtraActions = false;
+	bToggleCrouch = true;
+	bToggleZoom = true;
+	bAutoAtvUi = true;
+	bCrouchToggled = false;
+	bZoomToggled = false;
 	for (FActionButton& Button : ActionButtons) { Button.Anchor = Button.DefaultAnchor; }
 	ApplyButtonLayout();
 	UpdateActionOverlay(Controller.Get());
@@ -727,7 +767,9 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 					else
 					{
 						const float Before = GetVal();
-						const float Stepped = FMath::Clamp(FMath::RoundToFloat(Raw * 20.0f) / 20.0f, Min, Max);
+						const float Stepped = (Max - Min) >= 20.0f
+							? FMath::Clamp(FMath::RoundToFloat(Raw / 5.0f) * 5.0f, Min, Max)
+							: FMath::Clamp(FMath::RoundToFloat(Raw * 20.0f) / 20.0f, Min, Max);
 						SetVal(Stepped);
 						if (OnStepChanged && !FMath::IsNearlyEqual(Stepped, Before, 0.001f))
 						{
@@ -906,6 +948,35 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 		AddOptionRow(UiRows, VotvMobText(TEXT("Инверсия камеры Y"), TEXT("Invert Camera Y")),
 			[this, Alive]() { return (*Alive && bInvertLookY) ? FString(VotvMobText(TEXT("Вкл"), TEXT("On"))) : FString(VotvMobText(TEXT("Выкл"), TEXT("Off"))); },
 			[this, Alive]() { if (!*Alive) { return; } bInvertLookY = !bInvertLookY; SaveSettings(); });
+		AddOptionRow(UiRows, VotvMobText(TEXT("Режим приседа (Ctrl)"), TEXT("Crouch Mode (Ctrl)")),
+			[this, Alive]() { return (*Alive && bToggleCrouch) ? FString(VotvMobText(TEXT("Тумблер"), TEXT("Toggle"))) : FString(VotvMobText(TEXT("Удержание"), TEXT("Hold"))); },
+			[this, Alive]()
+			{
+				if (!*Alive) { return; }
+				bToggleCrouch = !bToggleCrouch;
+				if (!bToggleCrouch && bCrouchToggled)
+				{
+					bCrouchToggled = false;
+					SetKey(Controller.Get(), EKeys::LeftControl, false, bCrouchKeyDown);
+				}
+				SaveSettings();
+			});
+		AddOptionRow(UiRows, VotvMobText(TEXT("Режим зума (X)"), TEXT("Zoom Mode (X)")),
+			[this, Alive]() { return (*Alive && bToggleZoom) ? FString(VotvMobText(TEXT("Тумблер"), TEXT("Toggle"))) : FString(VotvMobText(TEXT("Удержание"), TEXT("Hold"))); },
+			[this, Alive]()
+			{
+				if (!*Alive) { return; }
+				bToggleZoom = !bToggleZoom;
+				if (!bToggleZoom && bZoomToggled)
+				{
+					bZoomToggled = false;
+					SetKey(Controller.Get(), EKeys::X, false, bZoomKeyDown);
+				}
+				SaveSettings();
+			});
+		AddOptionRow(UiRows, VotvMobText(TEXT("Авто-интерфейс ATV (квадроцикл)"), TEXT("Auto ATV Driving UI")),
+			[this, Alive]() { return (*Alive && bAutoAtvUi) ? FString(VotvMobText(TEXT("Вкл"), TEXT("On"))) : FString(VotvMobText(TEXT("Выкл"), TEXT("Off"))); },
+			[this, Alive]() { if (!*Alive) { return; } bAutoAtvUi = !bAutoAtvUi; SaveSettings(); });
 		AddOptionRow(UiRows, VotvMobText(TEXT("Доп. кнопки (Alt / Q / C / СКМ / Ввод)"), TEXT("Extra Buttons (Alt / Q / C / MMB / Enter)")),
 			[this, Alive]() { return (*Alive && bShowExtraActions) ? FString(VotvMobText(TEXT("Вкл"), TEXT("On"))) : FString(VotvMobText(TEXT("Выкл"), TEXT("Off"))); },
 			[this, Alive]()
@@ -973,6 +1044,25 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 		TSharedRef<SVerticalBox> GfxRows = SNew(SVerticalBox);
 
 		AddSectionTitle(GfxRows, VotvMobText(TEXT("ЭКРАН И ГРАФИКА"), TEXT("DISPLAY & GRAPHICS")), 10.0f);
+		GfxRows->AddSlot().AutoHeight().Padding(FMargin(24, 0, 16, 4))
+		[
+			SNew(STextBlock)
+			.Text_Lambda([Alive]()
+			{
+				return *Alive ? FText::FromString(GetMobileDeviceShortLabel()) : FText::GetEmpty();
+			})
+			.Font(HintFont).ColorAndOpacity(HintTextColor).AutoWrapText(true)
+		];
+		const FString PrevCrashNotice = GetMobilePreviousCrashShortNotice();
+		if (!PrevCrashNotice.IsEmpty())
+		{
+			GfxRows->AddSlot().AutoHeight().Padding(FMargin(24, 0, 16, 6))
+			[
+				SNew(STextBlock)
+				.Text(FText::FromString(PrevCrashNotice))
+				.Font(HintFont).ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.72f, 0.22f, 0.96f))).AutoWrapText(true)
+			];
+		}
 		const TFunction<void()> ApplyCustomGraphics = [Alive, Gfx, ApplyAndSyncGraphics]()
 		{
 			if (!*Alive) { return; }
@@ -1083,7 +1173,40 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				Gfx->ShadowLevel = (Gfx->ShadowLevel + 1) % 4;
 				ApplyCustomGraphics();
 			});
-		AddGraphicsSlider(GfxRows, VotvMobText(TEXT("Дальность отрисовки"), TEXT("View Distance")), &FMobileGraphicsSettings::ViewDistanceScale, 0.35f, 1.00f, ApplyCustomGraphics);
+		AddGraphicsSlider(GfxRows, VotvMobText(TEXT("Дальность отрисовки"), TEXT("View Distance")), &FMobileGraphicsSettings::ViewDistanceScale, 0.25f, 1.00f, ApplyCustomGraphics,
+			[](float Scale)
+			{
+				const int32 Pct = FMath::RoundToInt(Scale * 100.0f);
+				if (Scale >= 0.99f)
+				{
+					return IsVotvRussianLanguage()
+						? FString::Printf(TEXT("%d%% (ПК)"), Pct)
+						: FString::Printf(TEXT("%d%% (PC)"), Pct);
+				}
+				const float T = FMath::Clamp((Scale - 0.25f) / 0.75f, 0.0f, 1.0f);
+				const int32 Meters = FMath::RoundToInt(FMath::Lerp(90.0f, 650.0f, FMath::Pow(T, 1.35f)));
+				return IsVotvRussianLanguage()
+					? FString::Printf(TEXT("%d%% (~%d м)"), Pct, Meters)
+					: FString::Printf(TEXT("%d%% (~%d m)"), Pct, Meters);
+			});
+		AddOptionRow(GfxRows, VotvMobText(TEXT("Счётчик FPS и ОЗУ"), TEXT("FPS & RAM Overlay")),
+			[Alive]()
+			{
+				if (!*Alive) { return FString(); }
+				switch (GetMobileGraphicsSettings().PerfOverlayMode)
+				{
+				case 1: return FString(VotvMobText(TEXT("Только ОЗУ"), TEXT("RAM Only")));
+				case 2: return FString(VotvMobText(TEXT("FPS + ОЗУ"), TEXT("FPS + RAM")));
+				default: return FString(VotvMobText(TEXT("Выкл (нативный FPS)"), TEXT("Off (Native FPS)")));
+				}
+			},
+			[Alive, Gfx, ApplyAndSyncGraphics]()
+			{
+				if (!*Alive) { return; }
+				*Gfx = GetMobileGraphicsSettings();
+				Gfx->PerfOverlayMode = (Gfx->PerfOverlayMode + 1) % 3;
+				ApplyAndSyncGraphics();
+			});
 		AddOptionRow(GfxRows, VotvMobText(TEXT("Трава и листва"), TEXT("Grass & Foliage")),
 			[Alive]()
 			{
@@ -1228,31 +1351,55 @@ void FMobileTouchInput::BuildSettingsPanel(UUserWidget* Owner)
 				TEXT("Changes apply immediately: \"Display Resolution\" sets UI/buffer sharpness (720p..native), while \"3D Resolution\" controls 3D scene pixel scale."))))
 			.Font(HintFont).ColorAndOpacity(HintTextColor).AutoWrapText(true)
 		];
+		const TSharedRef<double> LogSharedUntilSec = MakeShared<double>(-1.0);
 		GfxRows->AddSlot().AutoHeight().Padding(FMargin(24, 6, 16, 12))
 		[
 			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 10, 0)
+			[
+				SNew(SBox).MinDesiredWidth(190.0f).HeightOverride(36.0f)
+				[
+					SNew(SButton).ButtonStyle(&(*PanelButtonStyle)).IsFocusable(false)
+					.ContentPadding(FMargin(14, 4))
+					.HAlign(HAlign_Center).VAlign(VAlign_Center)
+					.OnClicked_Lambda([Alive, LogSharedUntilSec]()
+					{
+						if (*Alive)
+						{
+							ExportAndShareMobileDiagnosticsReport();
+							*LogSharedUntilSec = FPlatformTime::Seconds() + 3.0;
+						}
+						return FReply::Handled();
+					})
+					[
+						SNew(STextBlock)
+						.Font(SettingsButtonFont).ColorAndOpacity(SettingsButtonTextColor)
+						.Justification(ETextJustify::Center)
+						.Text_Lambda([Alive, LogSharedUntilSec]()
+						{
+							if (!*Alive) { return FText::GetEmpty(); }
+							if (FPlatformTime::Seconds() < *LogSharedUntilSec)
+							{
+								return FText::FromString(VotvMobText(TEXT("Лог скопирован!"), TEXT("Log Copied!")));
+							}
+							return FText::FromString(VotvMobText(TEXT("Отправить лог"), TEXT("Share Log")));
+						})
+					]
+				]
+			]
 			+ SHorizontalBox::Slot().FillWidth(1.0f)
 			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 10, 0)
 			[
-				MakeActionButton(VotvMobText(TEXT("Сброс (Баланс)"), TEXT("Reset (Balanced)")), 170.0f, [Alive, Gfx, ApplyAndSyncGraphics]()
+				MakeActionButton(VotvMobText(TEXT("Сброс (Авто)"), TEXT("Reset (Auto)")), 160.0f, [Alive, Gfx, ApplyAndSyncGraphics]()
 				{
 					if (!*Alive) { return; }
-					ApplyQualityPresetToSettings(1, *Gfx);
-					Gfx->PortalScale = 0.50f;
-					Gfx->TargetFPS = 30;
-					Gfx->AAMode = 0;
-					Gfx->MobileMSAA = 1;
-					Gfx->Brightness = 1.00f;
-					Gfx->bAutoExposure = false;
-					Gfx->DisplayScaleMode = 0;
-					Gfx->bExpandCutout = true;
-					Gfx->bUnlockAspectRatio = true;
+					ApplyAutoHardwareGraphicsDefaults(*Gfx);
 					ApplyAndSyncGraphics();
 				})
 			]
 			+ SHorizontalBox::Slot().AutoWidth()
 			[
-				MakeActionButton(VotvMobText(TEXT("Применить сейчас"), TEXT("Apply Now")), 190.0f, ApplyAndSyncGraphics)
+				MakeActionButton(VotvMobText(TEXT("Применить сейчас"), TEXT("Apply Now")), 180.0f, ApplyAndSyncGraphics)
 			]
 		];
 
@@ -1311,6 +1458,8 @@ namespace
 	bool (*GCoopOverlayOpenFn)() = nullptr;
 	bool (*GCoopPauseMenuOpenFn)() = nullptr;
 	bool (*GCoopPauseMenuCloseFn)() = nullptr;
+	bool (*GCoopSessionRunningFn)() = nullptr;
+	bool (*GCoopChatOpenFn)() = nullptr;
 }
 
 void VotVMobileInputGuard::SetCoopOverlayHitTest(bool (*HitTestFn)(float ScreenX, float ScreenY))
@@ -1348,9 +1497,34 @@ bool VotVMobileInputGuard::TryCloseCoopPauseMenu()
 	return GCoopPauseMenuCloseFn && GCoopPauseMenuCloseFn();
 }
 
+void VotVMobileInputGuard::SetCoopSessionRunningFn(bool (*IsRunningFn)())
+{
+	GCoopSessionRunningFn = IsRunningFn;
+}
+
+bool VotVMobileInputGuard::IsCoopSessionRunning()
+{
+	return GCoopSessionRunningFn && GCoopSessionRunningFn();
+}
+
+void VotVMobileInputGuard::SetCoopChatOpenFn(bool (*TryOpenFn)())
+{
+	GCoopChatOpenFn = TryOpenFn;
+}
+
+bool VotVMobileInputGuard::TryOpenCoopChat()
+{
+	return GCoopChatOpenFn && GCoopChatOpenFn();
+}
+
 bool VotVMobileInputGuard::IsSettingsOrLayoutUiOpen()
 {
 	return IsMobileSettingsPanelVisible() || GLayoutEditingActive;
+}
+
+int32 VotVMobileInputGuard::GetPerfOverlayMode()
+{
+	return GetMobileGraphicsSettings().PerfOverlayMode;
 }
 
 bool FMobileTouchInput::IsOverSettingsUI(const FPointerEvent& Event) const

@@ -1,51 +1,57 @@
-# v0.1.1-beta — Game Mode, разрешения, фиксы физики/звука/неба в обучении
+# v0.1.2-beta — Снижение пика ОЗУ, фиксы ARM Mali и перехватчик вылетов
 
 Неофициальный Android ARM64 / Desktop Vulkan SM5 порт Voices of the Void и русский `Game.locres` (**19 263 ключа**) для Android и ПК.
 
 **BYOA:** получите оригинал у **mrdrnose / EternityDev**: https://mrdrnose.itch.io/votv. `VotV-WindowsNoEditor.pak` не распространяется. [Установка и ограничения](https://github.com/ShavkatMoskvin/votv-android-port#readme), [DISCLAIMER](https://github.com/ShavkatMoskvin/votv-android-port/blob/main/DISCLAIMER.md).
 
-## Изменения APK
+## Как обновиться
 
-- **Физика ударов, взрыв/пожар/сигнализация у трансформатора и стук камней:** восстановлен `UcppInterface` (`enteredTheWater`, `exitTheWater`, `impactDamageCPP`, `impactSquishCPP`), а вместо заглушек реализованы `processPhysImpact`, `scrapingMath`, `boyoancy`, `boyoancyForce` и `getAudioComponents` по логике ПК-версии; добавлено автовосстановление 2 069 привязок `PhysMaterial` при загрузке ассетов/карт (`GeneratedPhysMaterials.inl` + `UpdatePhysicalMaterials()`).
-- **Звуки воды у бассейна и мелкие звуки:** `TrimIdleAudioResources()` больше не вызывает `FreeResources(true)` / остановку для зацикленных, виртуализированных и realtime OGG-звуков (`lakeLoop`, `waterRiverLoop`), а параметры звука выровнены с ПК (`PlatformHeadroomDB=-3.0`, `AudioMaxChannels=64`, `au.SetAudioChannelCount=64`).
-- **Голубое небо с облаками в обучении (`/Game/materials/basic/mat_fakeSky`):** пересобран оригинальный материал неба с движущимися облаками для Vulkan SM5 (`VotV-Fix_13_P.pak`, 48 266 байт) и встроен прямо в APK (`GeneratedSkyFixPak.inl`), поэтому **перекачивать архив патчей не нужно**.
-- Исправлен вылет Vulkan (`SIGSEGV` при пересоздании Swapchain) при сворачивании/возврате из фона и запуске системной записи экрана: `r.Vulkan.DelayAcquireBackBuffer=1` применяется через `ECVF_SetByCode` до `RHIInit()`, а `Hook_vkAcquireNextImageKHR` переводит `VK_ERROR_SURFACE_LOST_KHR` в `VK_ERROR_OUT_OF_DATE_KHR`.
-- Оригинальное название приложения **VotV** и оригинальная иконка игры в лаунчере вместо `VotV Probe`.
-- Ненавязчивые кнопки Telegram, Boosty и Ko-fi в мастере настройки, вверху меню/паузы и в пункте «Поддержать порт».
-- Android Game Mode metadata, `FLAG_KEEP_SCREEN_ON`, разрешения 720p / 1080p / 1440p / Native Max и настройки выреза `bExpandCutout`.
-- Скрытие `ui_menu borders` и снятие aspect-ограничения в `FMobileAspectViewExtension::SetupViewPoint`.
+**Патчи `.pak` не менялись.** Если игра уже установлена с комплектом патчей `v0.1.0-beta` / `v0.1.1-beta`, **достаточно скачать `VotV-Android-Shipping-arm64.apk` из этого релиза и установить поверх** — удалять приложение не нужно, все `.pak` и сохранения останутся на месте.
 
-## Проверки и открытые ошибки
+Для чистой установки с нуля: скачайте `VotV-Android-Shipping-arm64.apk` из этого релиза, а архив патчей `VotV-Mobile-Patches.zip` (8 `.pak`) — из [релиза v0.1.1-beta](https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta) (или через встроенный загрузчик патчей внутри приложения, который тянет те же 8 `.pak` из `v0.1.0-beta`).
 
-По живым тестам на **OnePlus Pad 2 (OPD2403, Snapdragon 8 Gen 3, Adreno 750, Android 15, экран 3000×2120)** проверены Game Mode overlay, удержание экрана, переключение разрешения и полноэкранный геймплей; наблюдалось **60–74 FPS**. Это не длительный бенчмарк на всех настройках.
+## Изменения APK (v0.1.2-beta)
 
-На **OnePlus 9RT 5G (MT2110, Snapdragon 888, Adreno 660, 8 ГБ LPDDR5, Android 14)** ранее проверена сборка `7c24d49a…`: подтверждены имя/иконка `VotV`, интерфейс проекта и **0 новых `SIGSEGV`** при двукратном сворачивании/возврате и запуске записи экрана. На устройствах с **8 ГБ физической ОЗУ** при тяжёлой нагрузке (запись экрана, фоновые приложения) Android `lowmemorykiller` всё ещё может выгрузить игру (`signal 9`), поскольку файл подкачки (RAM Expansion) не расширяет лимит памяти для буферов Vulkan; для стабильного сворачивания и записи рекомендуется **12+ ГБ физической ОЗУ**.
+- **Снижение пика ОЗУ до главного меню (~1,5–2,0 ГБ вместо ~2,5–2,7 ГБ):**
+  - Добавлен lossless `PhysicsDiskCache` с CRC32-проверкой (`Saved/PhysicsCache/PhysXCache_v1.bin`): неактивные PhysX-меши каталога (~228 MiB) временно выгружаются на диск на `preLoad` / `menu` и бесшовно восстанавливаются при входе на карту.
+  - Отключена синхронная компиляция ~3 100 шейдеров при старте (`r.CreateShadersOnLoad=0`, `r.ShaderPipelineCache.Enabled=0`), уменьшены `PakCacheMaxBlockMemory=16` и `r.Vulkan.DSetCacheTargetSetsPerPool=4096`.
+  - Временное ограничение пула текстур на этапе загрузки и меню (`128 MiB` на `<=6 ГБ` / `160 MiB` на `8+ ГБ`) с автоматическим возвратом к полному качеству текстур на карте (`420 / 512 MiB` на `8+ ГБ`, `200 MiB` на `<=6 ГБ`).
+- **Фиксы запуска на ARM Mali (MediaTek Dimensity и др.) и слабых Adreno:**
+  - Перехватчики SPIR-V / PSO / Vulkan-барьеров (`InstallMobileVulkanPsoDiag`) теперь ставятся на фазе `EDelayedRegisterRunPhase::ShaderTypesReady` — сразу после `RHIInit()`, ещё до `CompileGlobalShaderMap` и инициализации Slate.
+  - Упреждающая санитизация PSO: отключение `depthBoundsTestEnable` + `VK_DYNAMIC_STATE_DEPTH_BOUNDS` при `!GSupportsDepthBoundsTest`, `polygonMode = FILL`, `alphaToOneEnable = VK_FALSE`, фолбэк при отказе `dualSrcBlend` даже для `attachmentCount == 1`.
+  - Упреждающая перепись конфликтного `SampleMask` (Input+Output) в `Hook_vkCreateShaderModule` на не-Qualcomm GPU и защита `vkCmdPipelineBarrier` для всех вендоров GPU.
+- **Автоопределение железа и ОЗУ:**
+  - Профиль памяти и графики подбирается автоматически по модели SoC/GPU и объёму ОЗУ (`<=6 ГБ` / `8 ГБ` / `12+ ГБ`); ручной тумблер «Экономия ОЗУ» убран, в настройках отображаются характеристики устройства и кнопка «Сброс (Авто)».
+- **Отправка диагностического лога (включая вылеты ДО меню / чёрный экран):**
+  - Async-signal-safe обработчик нативных крашей (`SIGSEGV / SIGABRT / SIGBUS / SIGFPE / SIGILL`) ставится до `RHIInit()` и фиксирует этап загрузки (`VotV_EarlyBoot.txt`), сигнал, библиотеку (`.so`), смещение и `ApplicationExitInfo` Android.
+  - Если прошлый запуск упал **до главного меню**, при следующем запуске движок ставится на паузу и автоматически открывается стартовое окно с красным баннером и кнопкой **«Отправить лог вылета разработчику»** (копирует отчёт, сохраняет `Saved/VotV_DiagReport.txt` и открывает системное меню «Поделиться»).
+  - В настройках внутри игры также добавлена кнопка **«Отправить лог»** (включает текущую сессию и сохранённый отчёт о прошлом вылете/LMK).
 
-**Текущий APK (`3bdd781d…`) прошёл сборку (`BUILD_EXIT=0`) и бинарную проверку встроенного кода и `VotV-Fix_13_P.pak`, но живая проверка именно этого билда на телефоне/планшете ещё предстоит** (OPD2403 / MT2110 / RMX5011).
+## Живая проверка на устройстве
 
-APK: **67 594 411 байт**, SHA-256:
+Проверено на **OnePlus 9RT 5G (MT2110, Snapdragon 888, Adreno 660, 8 ГБ LPDDR5, Android 14)** на финальном APK `f94ac471…`:
+- `PhysicsDiskCache` открылся без ошибок, выгрузил `2 420` неактивных мешей (`228 MiB`) на диск при загрузке и без единой ошибки CRC восстановил `1 890` мешей на карте `Untitled_1`.
+- Пик RSS до Омеги снизился до **`1 990 MiB`** (`preLoad` устоялся на **`1 565 MiB`**), меню — **`1 630 MiB`** (пик с иконками **`2 159 MiB`** против `2 542 MiB` ранее), в игре `Untitled_1` через 2 минуты — **`1 602 MiB`** при полном пуле текстур `420 MiB`.
+- Проверены ранние хуки Vulkan (`ShaderTypesReady`), возврат из фона (`SURFACE_LOST → OUT_OF_DATE`), запись `VotV_EarlyBoot.txt` (`STAGE=GAME_LOADED`) и экспорт лога из настроек (`2 721` символ).
+
+Проверка на **ARM Mali (MediaTek)**, слабых **Adreno 610** и физических устройствах с **6 ГБ ОЗУ** продолжается с помощью встроенного сборщика логов.
+
+## Файлы этого релиза
+
+APK: **67 671 826 байт** (64,54 МиБ), SHA-256:
 
 ```text
-3bdd781dcd6105eef981faafbcba0d459bc232b988b66611ccf4bcebdc7ae759
+f94ac4713c4f9fa27242e890ed212b9ab3fe4edf4fb6bd39e930ee90dc543f74
 ```
 
-Патчи относительно предыдущего комплекта не менялись (новый фикс неба `VotV-Fix_13_P.pak` встроен прямо в APK). Если восемь PAK уже совпадают по SHA-256, достаточно обновить APK поверх установленного приложения. Не удаляйте приложение ради обновления: сначала сохраните собственные данные.
+- `VotV-Android-Shipping-arm64.apk` — актуальный APK (v0.1.2-beta)
+- `UE4CommandLine.txt` — обновлённая командная строка (`-PakCacheMaxBlockMemory=16`)
+- `SHA256SUMS.txt` — контрольные суммы всех файлов комплекта
+- `install_android.ps1`, `install_android.cmd`, `install_pc_ru.ps1` — скрипты установки через ADB и ПК-русификатор
 
-## 15 файлов
+Неизменившиеся 8 `.pak` файлов и единый архив `VotV-Mobile-Patches.zip` (1 355 328 746 байт) доступны в [релизе v0.1.1-beta](https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta) и [v0.1.0-beta](https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.0-beta).
 
-- `VotV-Android-Shipping-arm64.apk`
-- `VotV-Mobile-Patches.zip` — те же восемь PAK одним ZIP (1 355 328 746 байт)
-- `VotV-AndroidProbe_P.pak`
-- `VotV-Fix_10_P.pak`, `VotV-Fix_11_P.pak`, `VotV-Fix_12_P.pak`
-- `VotV-RenderStart_SM5_7_P.pak`, `VotV-RenderStart_SM5_8_P.pak`
-- `VotV-RussianFull_99_P.pak`
-- `VotV-ScriptCPU_1_P.pak`
-- `UE4CommandLine.txt`, `SHA256SUMS.txt`
-- `install_android.ps1`, `install_android.cmd`, `install_pc_ru.ps1`
-
-Контрольные суммы всех 14 остальных файлов — в `SHA256SUMS.txt`. При установке с телефона скачайте APK и ZIP; через ADB — APK, восемь PAK, конфиг, манифест и установщики. Встроенный загрузчик патчей обращается к `v0.1.0-beta`, где те же PAK; APK берите из этого релиза.
-
-GitHub не назначает prerelease как `/releases/latest`, поэтому используйте прямую ссылку: https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.1-beta.
+GitHub не назначает prerelease как `/releases/latest`, поэтому используйте прямую ссылку: https://github.com/ShavkatMoskvin/votv-android-port/releases/tag/v0.1.2-beta.
 
 ## Ссылки проекта и добровольная поддержка
 
@@ -53,5 +59,4 @@ GitHub не назначает prerelease как `/releases/latest`, поэто�
 Boosty: https://boosty.to/votv_android_port_ru
 Ko-fi: https://ko-fi.com/votvandroidru
 
-Страницы добровольной поддержки труда по портированию и локализации: https://boosty.to/votv_android_port_ru / https://ko-fi.com/votvandroidru. Игра, APK и чужие ресурсы не продаются; скачивание не зависит от доната. Готовность приёма платежей пока не подтверждена: она зависит от завершения верификации и подключения выплат автором.
 BYOA: оригинальные ресурсы получите самостоятельно у mrdrnose / EternityDev: https://mrdrnose.itch.io/votv.

@@ -1,9 +1,12 @@
 #include "MobileVulkanPsoDiag.h"
 #include "MobileVulkanSpirvFix.h"
+#include "MobileDeviceDiagnostics.h"
+#include "MobileGraphicsBudget.h"
 
 #include "Misc/App.h"
 #include "Misc/Crc.h"
 #include "Misc/ScopeLock.h"
+#include "Misc/ScopeRWLock.h"
 #include "RHI.h"
 
 #if PLATFORM_ANDROID
@@ -55,7 +58,7 @@ namespace VulkanDynamicAPI
 namespace
 {
 FCriticalSection GVulkanDiagMutex;
-FCriticalSection GBarrierStateMutex;
+FRWLock GBarrierStateLock;
 bool GVulkanDiagInstalled = false;
 
 PFN_vkGetDeviceProcAddr GOrigGetDeviceProcAddr = nullptr;
@@ -107,9 +110,86 @@ static FDelayedAutoRegisterHelper GForceVulkanDelayAcquire1(
 			__android_log_write(ANDROID_LOG_WARN, "VotVVulkan",
 				"MOBILE_VULKAN_DELAY_ACQUIRE_FORCED: cvar_not_found_at_TaskGraphSystemReady");
 		}
+		ApplyEarlyLowRamBootCVars();
+		RecordMobileEarlyBootStage("EARLY_TASKGRAPH");
 	});
-TSet<uint64> GEndedCmdBuffers;
-TSet<uint64> GDeadImages;
+
+// Install our Vulkan SPIR-V / PSO / barrier hooks immediately after RHIInit() and BEFORE
+// CompileGlobalShaderMap() & Slate renderer init (LaunchEngineLoop.cpp:2669) so ARM Mali /
+// non-Adreno GPUs are protected on global SM5 shaders and first-frame Slate pipelines too.
+static FDelayedAutoRegisterHelper GEarlyInstallVulkanPsoDiag(
+	EDelayedRegisterRunPhase::ShaderTypesReady,
+	[]()
+	{
+		InstallMobileVulkanPsoDiag();
+		RecordMobileEarlyBootStage("POST_RHI_INIT");
+	});
+// FIFO-bounded handle set so long sessions never accumulate stale Vulkan handles unboundedly
+// while always retaining the most recently destroyed/ended handles for resume/swapchain crash protection.
+template<int32 MaxEntries>
+struct FBoundedHandleSet
+{
+	TMap<uint64, int32> HandleToSlot;
+	TArray<uint64> Ring;
+	int32 WritePos = 0;
+
+	void Add(uint64 Handle)
+	{
+		if (Handle == 0 || HandleToSlot.Contains(Handle))
+		{
+			return;
+		}
+		int32 Slot = 0;
+		if (Ring.Num() < MaxEntries)
+		{
+			Slot = Ring.Add(Handle);
+		}
+		else
+		{
+			Slot = WritePos;
+			const uint64 Evicted = Ring[Slot];
+			if (Evicted != 0)
+			{
+				HandleToSlot.Remove(Evicted);
+			}
+			Ring[Slot] = Handle;
+			WritePos = (WritePos + 1) % MaxEntries;
+		}
+		HandleToSlot.Add(Handle, Slot);
+	}
+
+	void Remove(uint64 Handle)
+	{
+		if (int32* Slot = HandleToSlot.Find(Handle))
+		{
+			if (*Slot >= 0 && *Slot < Ring.Num())
+			{
+				Ring[*Slot] = 0;
+			}
+			HandleToSlot.Remove(Handle);
+		}
+	}
+
+	bool Contains(uint64 Handle) const
+	{
+		return HandleToSlot.Contains(Handle);
+	}
+
+	int32 Num() const
+	{
+		return HandleToSlot.Num();
+	}
+
+	void Empty()
+	{
+		HandleToSlot.Empty();
+		Ring.Empty();
+		WritePos = 0;
+	}
+};
+
+FBoundedHandleSet<512> GEndedCmdBuffers;
+FBoundedHandleSet<2048> GDeadImages;
 TMap<uint64, TArray<uint64>> GSwapchainImages;
 
 VkResult VKAPI_CALL Hook_vkBeginCommandBuffer(VkCommandBuffer CommandBuffer, const VkCommandBufferBeginInfo* BeginInfo)
@@ -117,7 +197,7 @@ VkResult VKAPI_CALL Hook_vkBeginCommandBuffer(VkCommandBuffer CommandBuffer, con
 	const VkResult Res = GOrigBeginCommandBuffer(CommandBuffer, BeginInfo);
 	if (Res == VK_SUCCESS && CommandBuffer != VK_NULL_HANDLE)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FWriteScopeLock Lock(GBarrierStateLock);
 		GEndedCmdBuffers.Remove(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
 	}
 	return Res;
@@ -127,7 +207,7 @@ VkResult VKAPI_CALL Hook_vkEndCommandBuffer(VkCommandBuffer CommandBuffer)
 {
 	if (CommandBuffer != VK_NULL_HANDLE)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FWriteScopeLock Lock(GBarrierStateLock);
 		GEndedCmdBuffers.Add(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
 	}
 	return GOrigEndCommandBuffer(CommandBuffer);
@@ -137,7 +217,7 @@ VkResult VKAPI_CALL Hook_vkResetCommandBuffer(VkCommandBuffer CommandBuffer, VkC
 {
 	if (CommandBuffer != VK_NULL_HANDLE)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FWriteScopeLock Lock(GBarrierStateLock);
 		GEndedCmdBuffers.Add(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
 	}
 	return GOrigResetCommandBuffer(CommandBuffer, Flags);
@@ -148,7 +228,7 @@ void VKAPI_CALL Hook_vkFreeCommandBuffers(
 {
 	if (CommandBuffers && CommandBufferCount > 0)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FWriteScopeLock Lock(GBarrierStateLock);
 		for (uint32 Index = 0; Index < CommandBufferCount; ++Index)
 		{
 			if (CommandBuffers[Index] != VK_NULL_HANDLE)
@@ -166,7 +246,7 @@ VkResult VKAPI_CALL Hook_vkCreateImage(
 	const VkResult Res = GOrigCreateImage(Device, CreateInfo, Allocator, OutImage);
 	if (Res == VK_SUCCESS && OutImage && *OutImage != VK_NULL_HANDLE)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FWriteScopeLock Lock(GBarrierStateLock);
 		GDeadImages.Remove(uint64(*OutImage));
 	}
 	return Res;
@@ -176,7 +256,7 @@ void VKAPI_CALL Hook_vkDestroyImage(VkDevice Device, VkImage Image, const VkAllo
 {
 	if (Image != VK_NULL_HANDLE)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FWriteScopeLock Lock(GBarrierStateLock);
 		GDeadImages.Add(uint64(Image));
 	}
 	GOrigDestroyImage(Device, Image, Allocator);
@@ -188,7 +268,7 @@ VkResult VKAPI_CALL Hook_vkGetSwapchainImagesKHR(
 	const VkResult Res = GOrigGetSwapchainImagesKHR(Device, Swapchain, SwapchainImageCount, SwapchainImages);
 	if ((Res == VK_SUCCESS || Res == VK_INCOMPLETE) && Swapchain != VK_NULL_HANDLE && SwapchainImageCount && SwapchainImages)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FWriteScopeLock Lock(GBarrierStateLock);
 		TArray<uint64>& Tracked = GSwapchainImages.FindOrAdd(uint64(Swapchain));
 		for (uint32 Index = 0; Index < *SwapchainImageCount; ++Index)
 		{
@@ -208,7 +288,7 @@ void VKAPI_CALL Hook_vkDestroySwapchainKHR(
 {
 	if (Swapchain != VK_NULL_HANDLE)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FWriteScopeLock Lock(GBarrierStateLock);
 		if (TArray<uint64>* Images = GSwapchainImages.Find(uint64(Swapchain)))
 		{
 			for (uint64 Handle : *Images)
@@ -256,17 +336,30 @@ VKAPI_ATTR void VKAPI_CALL Hook_vkCmdPipelineBarrier(
 
 	bool bCmdEnded = false;
 	bool bHasDeadImage = false;
+	uint32 FirstMissingImage = ImageBarrierCount;
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
-		bCmdEnded = GEndedCmdBuffers.Contains(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
-		if (!bCmdEnded && ImageBarriers && ImageBarrierCount > 0 && GDeadImages.Num() > 0)
+		FReadScopeLock ReadLock(GBarrierStateLock);
+		bCmdEnded = (GEndedCmdBuffers.Num() > 0) && GEndedCmdBuffers.Contains(uint64(reinterpret_cast<uintptr_t>(CommandBuffer)));
+		if (!bCmdEnded && ImageBarrierCount > 0)
 		{
-			for (uint32 Index = 0; Index < ImageBarrierCount; ++Index)
+			if (!ImageBarriers)
 			{
-				if (ImageBarriers[Index].image != VK_NULL_HANDLE && GDeadImages.Contains(uint64(ImageBarriers[Index].image)))
+				FirstMissingImage = 0;
+			}
+			else
+			{
+				const bool bCheckDead = (GDeadImages.Num() > 0);
+				for (uint32 Index = 0; Index < ImageBarrierCount; ++Index)
 				{
-					bHasDeadImage = true;
-					break;
+					const VkImage Img = ImageBarriers[Index].image;
+					if (Img == VK_NULL_HANDLE)
+					{
+						if (FirstMissingImage == ImageBarrierCount) { FirstMissingImage = Index; }
+					}
+					else if (bCheckDead && GDeadImages.Contains(uint64(Img)))
+					{
+						bHasDeadImage = true;
+					}
 				}
 			}
 		}
@@ -304,19 +397,6 @@ VKAPI_ATTR void VKAPI_CALL Hook_vkCmdPipelineBarrier(
 		}
 	}
 
-	uint32 FirstMissingImage = 0;
-	if (ImageBarriers)
-	{
-		while (FirstMissingImage < ImageBarrierCount && ImageBarriers[FirstMissingImage].image != VK_NULL_HANDLE)
-		{
-			++FirstMissingImage;
-		}
-	}
-	else if (ImageBarrierCount > 0)
-	{
-		FirstMissingImage = 0;
-	}
-
 	if (FirstMissingImage == ImageBarrierCount && !bHasDeadImage && !bBadBuffer)
 	{
 		GOrigCmdPipelineBarrier(CommandBuffer, SrcStageMask, DstStageMask, DependencyFlags,
@@ -341,7 +421,7 @@ VKAPI_ATTR void VKAPI_CALL Hook_vkCmdPipelineBarrier(
 	TArray<VkImageMemoryBarrier, TInlineAllocator<8>> ValidImages;
 	if (ImageBarrierCount > 0 && ImageBarriers)
 	{
-		FScopeLock Lock(&GBarrierStateMutex);
+		FReadScopeLock ReadLock(GBarrierStateLock);
 		ValidImages.Reserve(ImageBarrierCount);
 		for (uint32 Index = 0; Index < ImageBarrierCount; ++Index)
 		{
@@ -604,12 +684,19 @@ struct FSanitizedGraphicsPipeline
 		if (Src.pRasterizationState)
 		{
 			Rasterization = *Src.pRasterizationState;
-			// Adreno 660 wideLines=0 requires lineWidth == 1.0f.
+			// Adreno & ARM Mali wideLines=0 requires lineWidth == 1.0f.
 			if (!FMath::IsNearlyEqual(Rasterization.lineWidth, 1.0f))
 			{
 				Rasterization.lineWidth = 1.0f;
 				bModified = true;
 				SanitizationNotes += TEXT("lineWidth1;");
+			}
+			// Android gameplay never needs wireframe/point fill; Mali/PowerVR drivers with fillModeNonSolid=0 reject non-FILL.
+			if (Rasterization.polygonMode != VK_POLYGON_MODE_FILL)
+			{
+				Rasterization.polygonMode = VK_POLYGON_MODE_FILL;
+				bModified = true;
+				SanitizationNotes += TEXT("polyFill;");
 			}
 			Info.pRasterizationState = &Rasterization;
 		}
@@ -617,6 +704,14 @@ struct FSanitizedGraphicsPipeline
 		if (Src.pDepthStencilState)
 		{
 			DepthStencil = *Src.pDepthStencilState;
+			// UE 4.27 VulkanState.cpp sets depthBoundsTestEnable without checking GSupportsDepthBoundsTest.
+			// ARM Mali GPUs (e.g. Mali-G615 on Poco X6 Pro) have depthBounds=0 and can fail/crash if enabled.
+			if (!GSupportsDepthBoundsTest && DepthStencil.depthBoundsTestEnable != VK_FALSE)
+			{
+				DepthStencil.depthBoundsTestEnable = VK_FALSE;
+				bModified = true;
+				SanitizationNotes += TEXT("noDepthBounds;");
+			}
 			Info.pDepthStencilState = &DepthStencil;
 		}
 
@@ -641,6 +736,13 @@ struct FSanitizedGraphicsPipeline
 				bModified = true;
 				SanitizationNotes += TEXT("samples1;");
 			}
+			// ARM Mali does not support alphaToOne.
+			if (Multisample.alphaToOneEnable != VK_FALSE)
+			{
+				Multisample.alphaToOneEnable = VK_FALSE;
+				bModified = true;
+				SanitizationNotes += TEXT("noAlphaToOne;");
+			}
 			Info.pMultisampleState = &Multisample;
 		}
 
@@ -650,9 +752,26 @@ struct FSanitizedGraphicsPipeline
 			if (DynamicState.dynamicStateCount > 0 && DynamicState.pDynamicStates)
 			{
 				DynamicStates.Append(DynamicState.pDynamicStates, DynamicState.dynamicStateCount);
-				DynamicState.pDynamicStates = DynamicStates.GetData();
+				if (!GSupportsDepthBoundsTest && DynamicStates.Remove(VK_DYNAMIC_STATE_DEPTH_BOUNDS) > 0)
+				{
+					bModified = true;
+					SanitizationNotes += TEXT("stripDynDepthBounds;");
+				}
+				if (DynamicStates.Num() > 0)
+				{
+					DynamicState.dynamicStateCount = uint32(DynamicStates.Num());
+					DynamicState.pDynamicStates = DynamicStates.GetData();
+					Info.pDynamicState = &DynamicState;
+				}
+				else
+				{
+					Info.pDynamicState = nullptr;
+				}
 			}
-			Info.pDynamicState = &DynamicState;
+			else
+			{
+				Info.pDynamicState = &DynamicState;
+			}
 		}
 	}
 };
@@ -998,25 +1117,36 @@ bool TryRecoverSinglePipeline(
 		bool bDisableDepthBounds;
 		bool bStripDynDepthBounds;
 		bool bDisableOptionalRasterMsaa;
+		bool bStripAllDualSrc;
 	};
 
-	TArray<FAttempt, TInlineAllocator<4>> Attempts;
+	TArray<FAttempt, TInlineAllocator<6>> Attempts;
 	if (OriginalCache != VK_NULL_HANDLE)
 	{
-		Attempts.Add({ TEXT("null_pipeline_cache"), VK_NULL_HANDLE, false, false, false });
+		Attempts.Add({ TEXT("null_pipeline_cache"), VK_NULL_HANDLE, false, false, false, false });
 	}
 	if (BaseInfo.pDepthStencilState && BaseInfo.pDepthStencilState->depthBoundsTestEnable != VK_FALSE)
 	{
-		Attempts.Add({ TEXT("disable_depth_bounds"), VK_NULL_HANDLE, true, true, false });
+		Attempts.Add({ TEXT("disable_depth_bounds"), VK_NULL_HANDLE, true, true, false, false });
 	}
 	if ((BaseInfo.pRasterizationState && BaseInfo.pRasterizationState->depthClampEnable != VK_FALSE) ||
 		(BaseInfo.pMultisampleState && (BaseInfo.pMultisampleState->alphaToOneEnable != VK_FALSE || BaseInfo.pMultisampleState->sampleShadingEnable != VK_FALSE)))
 	{
-		Attempts.Add({ TEXT("disable_optional_raster_msaa"), VK_NULL_HANDLE, false, false, true });
+		Attempts.Add({ TEXT("disable_optional_raster_msaa"), VK_NULL_HANDLE, false, false, true, false });
+	}
+	// ARM Mali GPUs with dualSrcBlend=0 reject SRC1_* factors even when attachmentCount == 1.
+	if (BaseInfo.pColorBlendState && BaseInfo.pColorBlendState->attachmentCount == 1 && BaseInfo.pColorBlendState->pAttachments)
+	{
+		const VkPipelineColorBlendAttachmentState& Att0 = BaseInfo.pColorBlendState->pAttachments[0];
+		if (IsDualSrcBlendFactor(Att0.srcColorBlendFactor) || IsDualSrcBlendFactor(Att0.dstColorBlendFactor) ||
+			IsDualSrcBlendFactor(Att0.srcAlphaBlendFactor) || IsDualSrcBlendFactor(Att0.dstAlphaBlendFactor))
+		{
+			Attempts.Add({ TEXT("strip_single_att_dual_src"), VK_NULL_HANDLE, true, true, true, true });
+		}
 	}
 	else if (OriginalCache == VK_NULL_HANDLE)
 	{
-		Attempts.Add({ TEXT("strip_dyn_depth_bounds"), VK_NULL_HANDLE, true, true, true });
+		Attempts.Add({ TEXT("strip_dyn_depth_bounds"), VK_NULL_HANDLE, true, true, true, true });
 	}
 
 	for (const FAttempt& Attempt : Attempts)
@@ -1052,6 +1182,16 @@ bool TryRecoverSinglePipeline(
 				Copy.Multisample.sampleShadingEnable = VK_FALSE;
 			}
 		}
+		if (Attempt.bStripAllDualSrc && Copy.Info.pColorBlendState)
+		{
+			for (VkPipelineColorBlendAttachmentState& Att : Copy.BlendAttachments)
+			{
+				Att.srcColorBlendFactor = DowngradeDualSrcBlendFactor(Att.srcColorBlendFactor);
+				Att.dstColorBlendFactor = DowngradeDualSrcBlendFactor(Att.dstColorBlendFactor);
+				Att.srcAlphaBlendFactor = DowngradeDualSrcBlendFactor(Att.srcAlphaBlendFactor);
+				Att.dstAlphaBlendFactor = DowngradeDualSrcBlendFactor(Att.dstAlphaBlendFactor);
+			}
+		}
 
 		VkPipeline Candidate = VK_NULL_HANDLE;
 		const VkResult Res = GOrigCreateGraphicsPipelines(Device, Attempt.Cache, 1, &Copy.Info, Allocator, &Candidate);
@@ -1075,7 +1215,32 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_vkCreateShaderModule(
 	const VkAllocationCallbacks* pAllocator,
 	VkShaderModule* pShaderModule)
 {
-	const VkResult Res = GOrigCreateShaderModule(Device, pCreateInfo, pAllocator, pShaderModule);
+	bool bPreSanitizedNonQualcomm = false;
+	TArray<uint32> PreSanitizedWords;
+	VkShaderModuleCreateInfo EffectiveCreateInfo{};
+	const VkShaderModuleCreateInfo* CreateInfoToUse = pCreateInfo;
+	if (pCreateInfo && pCreateInfo->pCode && pCreateInfo->codeSize >= 20u && (pCreateInfo->codeSize % 4u) == 0u &&
+		GRHIVendorId != uint32(EGpuVendorId::Qualcomm))
+	{
+		const uint32 WordCount = uint32(pCreateInfo->codeSize) / 4u;
+		if (MobileVulkanSpirvFix::HasConflictingSampleMaskInAndOut(pCreateInfo->pCode, size_t(WordCount)) &&
+			MobileVulkanSpirvFix::SanitizeAdrenoSampleMaskSpirv(pCreateInfo->pCode, size_t(WordCount), false, PreSanitizedWords) &&
+			PreSanitizedWords.Num() >= 5)
+		{
+			EffectiveCreateInfo = *pCreateInfo;
+			EffectiveCreateInfo.codeSize = size_t(PreSanitizedWords.Num()) * sizeof(uint32);
+			EffectiveCreateInfo.pCode = PreSanitizedWords.GetData();
+			CreateInfoToUse = &EffectiveCreateInfo;
+			bPreSanitizedNonQualcomm = true;
+		}
+	}
+
+	VkResult Res = GOrigCreateShaderModule(Device, CreateInfoToUse, pAllocator, pShaderModule);
+	if (Res != VK_SUCCESS && bPreSanitizedNonQualcomm)
+	{
+		bPreSanitizedNonQualcomm = false;
+		Res = GOrigCreateShaderModule(Device, pCreateInfo, pAllocator, pShaderModule);
+	}
 	if (Res == VK_SUCCESS && pCreateInfo && pShaderModule && *pShaderModule != VK_NULL_HANDLE)
 	{
 		static const bool bFullDiag = FParse::Param(FCommandLine::Get(), TEXT("VotVMobileDiagnostics"));
@@ -1085,13 +1250,20 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_vkCreateShaderModule(
 		if (pCreateInfo->pCode && pCreateInfo->codeSize >= 20u && (pCreateInfo->codeSize % 4u) == 0u)
 		{
 			const uint32 WordCount = uint32(pCreateInfo->codeSize) / 4u;
-			if (MobileVulkanSpirvFix::HasConflictingSampleMaskInAndOut(pCreateInfo->pCode, size_t(WordCount)))
+			if (!bPreSanitizedNonQualcomm &&
+				MobileVulkanSpirvFix::HasConflictingSampleMaskInAndOut(pCreateInfo->pCode, size_t(WordCount)))
 			{
 				bConflicting = true;
 				Crc = FCrc::MemCrc32(pCreateInfo->pCode, int32(pCreateInfo->codeSize));
 				ConflictingWords.Append(pCreateInfo->pCode, int32(WordCount));
 				UE_LOG(LogTemp, Display, TEXT("MOBILE_VULKAN_SMASK_DETECTED: mod=0x%llx size=%u crc=0x%08x"),
 					uint64(*pShaderModule), uint32(pCreateInfo->codeSize), Crc);
+			}
+			else if (bPreSanitizedNonQualcomm)
+			{
+				__android_log_print(ANDROID_LOG_INFO, "VotVVulkan",
+					"MOBILE_VULKAN_SMASK_PRESANITIZED: vendor=0x%x origSize=%u newSize=%u",
+					GRHIVendorId, uint32(pCreateInfo->codeSize), uint32(EffectiveCreateInfo.codeSize));
 			}
 		}
 		if (bConflicting || bFullDiag)
@@ -1523,7 +1695,7 @@ void InstallMobileVulkanPsoDiag()
 		VulkanDynamicAPI::vkDestroyRenderPass = &Hook_vkDestroyRenderPass;
 	}
 	VulkanDynamicAPI::vkCreateGraphicsPipelines = &Hook_vkCreateGraphicsPipelines;
-	if (GRHIVendorId == uint32(EGpuVendorId::Qualcomm) && VulkanDynamicAPI::vkCmdPipelineBarrier)
+	if (VulkanDynamicAPI::vkCmdPipelineBarrier)
 	{
 		GOrigCmdPipelineBarrier = VulkanDynamicAPI::vkCmdPipelineBarrier;
 		VulkanDynamicAPI::vkCmdPipelineBarrier = &Hook_vkCmdPipelineBarrier;
@@ -1656,7 +1828,7 @@ void ShutdownMobileVulkanPsoDiag()
 	}
 
 	{
-		FScopeLock BarrierLock(&GBarrierStateMutex);
+		FWriteScopeLock BarrierLock(GBarrierStateLock);
 		GEndedCmdBuffers.Empty();
 		GDeadImages.Empty();
 		GSwapchainImages.Empty();

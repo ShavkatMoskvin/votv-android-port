@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <android/log.h>
 #include <sys/mman.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 #endif
 #include "MobileTouchInput.h"
+#include "MobileDeviceDiagnostics.h"
 #include "MobileMemoryDiagnostics.h"
 #include "MobileSignalCache.h"
 #include "MobileGraphicsBudget.h"
@@ -27,6 +29,7 @@
 #include "Async/Async.h"
 #include "Misc/App.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/Crc.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/Parse.h"
@@ -103,6 +106,10 @@
 #include "IPlatformFilePak.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVotVMobile, Log, All);
+
+#if PLATFORM_ANDROID
+extern FString GExternalFilePath;
+#endif
 
 namespace
 {
@@ -370,8 +377,241 @@ namespace
 	static const FName NAME_VotV_PhysXPC(TEXT("PhysXPC"));
 	static const FName NAME_VotV_PhysXGeneric(TEXT("PhysXGeneric"));
 	static FCriticalSection GBodySetupRemapLock;
+	// Defer eager StaticMesh::PostLoad CreatePhysicsMeshes() on preLoad/menu so ~2,392 unplaced
+	// catalog meshes never allocate ~550 MiB of PhysX data before entering a playable map.
+	static volatile int32 GDeferCatalogPhysicsMeshes = 1;
 
-	static bool RemapSingleBodySetupPhysXPC(UBodySetup* BS, bool bCheckLoadFlags, bool* bOutNeedsRetry = nullptr)
+#if PLATFORM_ANDROID
+	namespace PhysicsDiskCache
+	{
+		struct FSpilledEntry
+		{
+			int64 Offset = 0;
+			int32 RawSize = 0;
+			uint32 Crc32 = 0;
+		};
+
+		int32 GFd = -1;
+		int64 GWriteOffset = 0;
+		bool GbDisabled = false;
+		FString GCachePath;
+		TMap<FObjectKey, FSpilledEntry> GEntries;
+		uint64 GTotalSpilledBytes = 0;
+		int32 GRestoreCount = 0;
+
+		bool EnsureOpenLocked()
+		{
+			if (GbDisabled) { return false; }
+			if (GFd >= 0) { return true; }
+			IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+			FString SavedDir;
+			if (!::GExternalFilePath.IsEmpty())
+			{
+				SavedDir = FPaths::Combine(::GExternalFilePath, TEXT("UE4Game/VotV/VotV/Saved"));
+			}
+			else
+			{
+				SavedDir = FPaths::ProjectSavedDir();
+				if (!SavedDir.IsEmpty() && !SavedDir.StartsWith(TEXT("/")))
+				{
+					SavedDir = PlatformFile.ConvertToAbsolutePathForExternalAppForWrite(*SavedDir);
+				}
+			}
+			if (SavedDir.IsEmpty() || !SavedDir.StartsWith(TEXT("/"))) { return false; }
+			const FString CacheDir = FPaths::Combine(SavedDir, TEXT("PhysicsCache"));
+			PlatformFile.CreateDirectoryTree(*CacheDir);
+			GCachePath = FPaths::Combine(CacheDir, TEXT("PhysXCache_v1.bin"));
+			PlatformFile.DeleteFile(*GCachePath);
+
+			const FTCHARToUTF8 Utf8Path(*GCachePath);
+			GFd = ::open(Utf8Path.Get(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+			if (GFd < 0)
+			{
+				GbDisabled = true;
+				__android_log_print(ANDROID_LOG_WARN, "VotVMemory",
+					"MOBILE_PHYSICS_CACHE_OPEN_FAILED: path=%s errno=%d", Utf8Path.Get(), errno);
+				return false;
+			}
+			__android_log_print(ANDROID_LOG_INFO, "VotVMemory",
+				"MOBILE_PHYSICS_CACHE_OPENED: path=%s", Utf8Path.Get());
+			GWriteOffset = 0;
+			return true;
+		}
+
+		bool WriteAllAt(int32 Fd, const uint8* Data, int32 Size, int64 Offset)
+		{
+			int32 Written = 0;
+			while (Written < Size)
+			{
+				const ssize_t Res = ::pwrite(Fd, Data + Written, static_cast<size_t>(Size - Written), static_cast<off_t>(Offset + Written));
+				if (Res <= 0)
+				{
+					if (Res < 0 && errno == EINTR) { continue; }
+					return false;
+				}
+				Written += static_cast<int32>(Res);
+			}
+			return true;
+		}
+
+		bool ReadAllAt(int32 Fd, uint8* Data, int32 Size, int64 Offset)
+		{
+			int32 ReadTotal = 0;
+			while (ReadTotal < Size)
+			{
+				const ssize_t Res = ::pread(Fd, Data + ReadTotal, static_cast<size_t>(Size - ReadTotal), static_cast<off_t>(Offset + ReadTotal));
+				if (Res <= 0)
+				{
+					if (Res < 0 && errno == EINTR) { continue; }
+					return false;
+				}
+				ReadTotal += static_cast<int32>(Res);
+			}
+			return true;
+		}
+
+		bool HasEntryLocked(const UBodySetup* BS)
+		{
+			return BS != nullptr && GEntries.Contains(FObjectKey(BS));
+		}
+
+		bool SpillLocked(UBodySetup* BS, int64& OutSpilledBytes)
+		{
+			OutSpilledBytes = 0;
+			if (!IsValid(BS) || BS->bCreatedPhysicsMeshes || BS->bNeverNeedsCookedCollisionData || !BS->bHasCookedCollisionData)
+			{
+				return false;
+			}
+			const FObjectKey Key(BS);
+			if (GEntries.Contains(Key)) { return false; }
+
+			FName SourceFormat = NAME_None;
+			if (BS->CookedFormatData.Contains(NAME_VotV_PhysXGeneric))
+			{
+				SourceFormat = NAME_VotV_PhysXGeneric;
+			}
+			else if (BS->CookedFormatData.Contains(NAME_VotV_PhysXPC))
+			{
+				SourceFormat = NAME_VotV_PhysXPC;
+			}
+			if (SourceFormat == NAME_None) { return false; }
+
+			FByteBulkData& Bulk = BS->CookedFormatData.GetFormat(SourceFormat);
+			if (Bulk.IsLocked() || !Bulk.IsBulkDataLoaded()) { return false; }
+			const int64 BulkSize = Bulk.GetBulkDataSize();
+			if (BulkSize < 4 * 1024 || BulkSize > 64 * 1024 * 1024) { return false; }
+			if (!EnsureOpenLocked()) { return false; }
+
+			const void* SrcPtr = Bulk.LockReadOnly();
+			if (!SrcPtr)
+			{
+				Bulk.Unlock();
+				return false;
+			}
+			const uint32 Crc = FCrc::MemCrc32(SrcPtr, static_cast<int32>(BulkSize));
+			const int64 Offset = GWriteOffset;
+			const bool bWrote = WriteAllAt(GFd, static_cast<const uint8*>(SrcPtr), static_cast<int32>(BulkSize), Offset);
+			Bulk.Unlock();
+			if (!bWrote)
+			{
+				GbDisabled = true;
+				__android_log_print(ANDROID_LOG_WARN, "VotVMemory",
+					"MOBILE_PHYSICS_CACHE_WRITE_FAILED: bytes=%lld errno=%d", static_cast<long long>(BulkSize), errno);
+				return false;
+			}
+
+			GWriteOffset += BulkSize;
+			FSpilledEntry Entry;
+			Entry.Offset = Offset;
+			Entry.RawSize = static_cast<int32>(BulkSize);
+			Entry.Crc32 = Crc;
+			GEntries.Add(Key, Entry);
+			GTotalSpilledBytes += static_cast<uint64>(BulkSize);
+
+			BS->bSharedCookedData = false;
+			BS->CookedFormatData.FlushData();
+			OutSpilledBytes = BulkSize;
+			return true;
+		}
+
+		bool RestoreLocked(UBodySetup* BS)
+		{
+			if (!IsValid(BS)) { return false; }
+			const FObjectKey Key(BS);
+			FSpilledEntry* Found = GEntries.Find(Key);
+			if (!Found) { return false; }
+			if (GFd < 0 || Found->RawSize <= 0)
+			{
+				GEntries.Remove(Key);
+				return false;
+			}
+
+			FByteBulkData& GenBulk = BS->CookedFormatData.GetFormat(NAME_VotV_PhysXGeneric);
+			if (GenBulk.IsLocked()) { return false; }
+			GenBulk.Lock(LOCK_READ_WRITE);
+			void* DstPtr = GenBulk.Realloc(Found->RawSize);
+			const bool bReadOk = DstPtr && ReadAllAt(GFd, static_cast<uint8*>(DstPtr), Found->RawSize, Found->Offset);
+			const uint32 ReadCrc = bReadOk ? FCrc::MemCrc32(DstPtr, Found->RawSize) : 0u;
+			GenBulk.Unlock();
+
+			if (!bReadOk || ReadCrc != Found->Crc32)
+			{
+				GenBulk.RemoveBulkData();
+				__android_log_print(ANDROID_LOG_ERROR, "VotVMemory",
+					"MOBILE_PHYSICS_CACHE_RESTORE_FAILED: obj=%s readOk=%d crc=%u!=%u",
+					TCHAR_TO_UTF8(*BS->GetPathName()), bReadOk ? 1 : 0, ReadCrc, Found->Crc32);
+				return false;
+			}
+
+			if (GTotalSpilledBytes >= static_cast<uint64>(Found->RawSize))
+			{
+				GTotalSpilledBytes -= static_cast<uint64>(Found->RawSize);
+			}
+			GEntries.Remove(Key);
+			BS->bSharedCookedData = false;
+			BS->bCreatedPhysicsMeshes = false;
+			BS->bFailedToCreatePhysicsMeshes = false;
+			++GRestoreCount;
+			return true;
+		}
+
+		void PruneDeadEntriesLocked()
+		{
+			for (auto It = GEntries.CreateIterator(); It; ++It)
+			{
+				if (It.Key().ResolveObjectPtr() == nullptr)
+				{
+					if (GTotalSpilledBytes >= static_cast<uint64>(It.Value().RawSize))
+					{
+						GTotalSpilledBytes -= static_cast<uint64>(It.Value().RawSize);
+					}
+					It.RemoveCurrent();
+				}
+			}
+		}
+
+		void Shutdown()
+		{
+			FScopeLock Lock(&GBodySetupRemapLock);
+			GEntries.Empty();
+			GTotalSpilledBytes = 0;
+			if (GFd >= 0)
+			{
+				::close(GFd);
+				GFd = -1;
+			}
+			if (!GCachePath.IsEmpty())
+			{
+				FPlatformFileManager::Get().GetPlatformFile().DeleteFile(*GCachePath);
+				GCachePath.Empty();
+			}
+			GWriteOffset = 0;
+			GbDisabled = false;
+		}
+	}
+#endif
+
+	static bool RemapSingleBodySetupPhysXPC(UBodySetup* BS, bool bCheckLoadFlags, bool* bOutNeedsRetry = nullptr, bool bPreserveCookedBulk = false)
 	{
 		if (bOutNeedsRetry) { *bOutNeedsRetry = false; }
 		if (!IsValid(BS) || BS->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_BeginDestroyed | RF_FinishDestroyed) || BS->IsUnreachable())
@@ -390,11 +630,10 @@ namespace
 		}
 
 		FScopeLock Lock(&GBodySetupRemapLock);
-		// Keep cooked PhysXGeneric bytes alive so runtime physics trims never wipe collision permanently.
 		if (BS->CookedFormatData.Contains(NAME_VotV_PhysXGeneric) &&
 			BS->CookedFormatData.GetFormat(NAME_VotV_PhysXGeneric).GetBulkDataSize() > 0)
 		{
-			BS->bSharedCookedData = true;
+			BS->bSharedCookedData = bPreserveCookedBulk;
 			return false;
 		}
 		if (!BS->CookedFormatData.Contains(NAME_VotV_PhysXPC))
@@ -433,9 +672,9 @@ namespace
 			PcBulk.RemoveBulkData();
 		}
 
-		// Preserve PhysXGeneric across FinishCreatingPhysicsMeshes_PhysX (avoids FlushData on runtime trims)
-		// and clear stale flags in case CreatePhysicsMeshes previously ran before remap.
-		BS->bSharedCookedData = true;
+		// When bPreserveCookedBulk is false, FinishCreatingPhysicsMeshes_PhysX immediately frees
+		// PhysXGeneric bulk bytes after building runtime PhysX geometry (eliminates double RAM).
+		BS->bSharedCookedData = bPreserveCookedBulk;
 		BS->bCreatedPhysicsMeshes = false;
 		BS->bFailedToCreatePhysicsMeshes = false;
 		return true;
@@ -452,6 +691,9 @@ namespace
 		uint8 GOrigBytes[kPatchBytes]{};
 		bool GbInstalled = false;
 		FThreadSafeCounter GSyncRemapCount;
+		FThreadSafeCounter GDeferredMenuCount;
+
+		bool IsInstalled() { return GbInstalled; }
 
 		void BuildBranch16(uint8 Out[kPatchBytes], void* Dst)
 		{
@@ -496,7 +738,25 @@ namespace
 
 		void DetourCreatePhysicsMeshes(UBodySetup* This)
 		{
-			if (RemapSingleBodySetupPhysXPC(This, false))
+			if (IsValid(This) && This->bHasCookedCollisionData && !This->bNeverNeedsCookedCollisionData)
+			{
+				FScopeLock Lock(&GBodySetupRemapLock);
+				if (FPlatformAtomics::AtomicRead(&GDeferCatalogPhysicsMeshes) != 0)
+				{
+					if (This->CookedFormatData.Contains(NAME_VotV_PhysXPC) ||
+						This->CookedFormatData.Contains(NAME_VotV_PhysXGeneric) ||
+						PhysicsDiskCache::HasEntryLocked(This))
+					{
+						GDeferredMenuCount.Increment();
+						return;
+					}
+				}
+				else
+				{
+					PhysicsDiskCache::RestoreLocked(This);
+				}
+			}
+			if (RemapSingleBodySetupPhysXPC(This, false, nullptr, false))
 			{
 				GSyncRemapCount.Increment();
 			}
@@ -842,10 +1102,19 @@ namespace
 		};
 		const bool bInBackground = (FPlatformAtomics::AtomicRead(&GMobileAppInBackground) != 0)
 			|| (Reason && FCString::Strcmp(Reason, TEXT("EnterBackground")) == 0);
+		const bool bLowRam = IsMobileLowRamModeActive();
 		UpdateMobileStreamingBudget(bInBackground, bDuringMapLoad, FPlatformMemory::GetStats().AvailablePhysical, Reason);
-		ClampIntMax(TEXT("r.Streaming.MipBias"), 0, false, ECVF_SetByConsole);
+		if (bLowRam)
 		{
-			const int32 TargetRtPoolMin = bInBackground ? FMath::Min(RenderTargetPoolMinLimit, 32) : FMath::Min(96, RenderTargetPoolMinLimit);
+			EnsureIntMin(TEXT("r.Streaming.MipBias"), 1, ECVF_SetByConsole);
+		}
+		else
+		{
+			ClampIntMax(TEXT("r.Streaming.MipBias"), 0, false, ECVF_SetByConsole);
+		}
+		{
+			const int32 EffectiveRtLimit = bLowRam ? FMath::Min(RenderTargetPoolMinLimit, 16) : RenderTargetPoolMinLimit;
+			const int32 TargetRtPoolMin = bInBackground ? FMath::Min(EffectiveRtLimit, 16) : FMath::Min(96, EffectiveRtLimit);
 			if (IConsoleVariable* RtVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RenderTargetPoolMin")))
 			{
 				if (!RtVar->TestFlags(ECVF_ReadOnly) && (RtVar->GetFlags() & ECVF_SetByMask) != ECVF_SetByCommandline)
@@ -914,10 +1183,10 @@ namespace
 		if (bFollowGame)
 		{
 			// Cap maximum shadow/foliage/anisotropy cost in FollowGame mode with SetByScalability so sg.* stays switchable.
-			ClampIntMax(TEXT("r.Shadow.MaxResolution"), 1024, false, ECVF_SetByScalability);
-			ClampIntMax(TEXT("r.Shadow.MaxCSMResolution"), 1024, false, ECVF_SetByScalability);
-			ClampIntMax(TEXT("r.Shadow.CSM.MaxCascades"), GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5 ? 2 : 1, false, ECVF_SetByScalability);
-			ClampIntMax(TEXT("r.MaxAnisotropy"), 4, false, ECVF_SetByScalability);
+			ClampIntMax(TEXT("r.Shadow.MaxResolution"), bLowRam ? 512 : 1024, false, ECVF_SetByScalability);
+			ClampIntMax(TEXT("r.Shadow.MaxCSMResolution"), bLowRam ? 512 : 1024, false, ECVF_SetByScalability);
+			ClampIntMax(TEXT("r.Shadow.CSM.MaxCascades"), (!bLowRam && GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5) ? 2 : 1, false, ECVF_SetByScalability);
+			ClampIntMax(TEXT("r.MaxAnisotropy"), bLowRam ? 2 : 4, false, ECVF_SetByScalability);
 			auto ClampFloatMax = [](const TCHAR* Name, float Limit)
 			{
 				if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
@@ -992,9 +1261,17 @@ namespace
 		int32 FlushedCookedCount = 0;
 		uint64 FlushedCookedBytes = 0;
 #if PLATFORM_ANDROID
+		int32 SpilledCount = 0;
+		uint64 SpilledBytesThisPass = 0;
+		uint64 SpilledSinceTrim = 0;
 		uint64 ActiveLoadedCookedBytes = 0;
 		uint64 InactiveLoadedCookedBytes = 0;
+		{
+			FScopeLock Lock(&GBodySetupRemapLock);
+			PhysicsDiskCache::PruneDeadEntriesLocked();
+		}
 #endif
+		constexpr EObjectFlags LoadBusyFlags = RF_NeedInitialization | RF_NeedLoad | RF_NeedPostLoad | RF_NeedPostLoadSubobjects;
 		for (TObjectIterator<UBodySetup> It; It; ++It)
 		{
 			UBodySetup* BS = *It;
@@ -1002,9 +1279,35 @@ namespace
 			{
 				continue;
 			}
+			const bool bActive = ActiveBodySetups.Contains(BS);
+#if PLATFORM_ANDROID
+			// Spill raw cooked PhysX data of unplaced/inactive catalog meshes to flash (~230-250 MiB saved on preLoad/menu).
+			// DetourCreatePhysicsMeshes restores any spilled mesh transparently on demand with CRC32 verification.
+			if (!bActive && !BS->bCreatedPhysicsMeshes && !BS->HasAnyFlags(LoadBusyFlags) &&
+				!BS->HasAnyInternalFlags(EInternalObjectFlags::AsyncLoading))
+			{
+				int64 OneSpillBytes = 0;
+				bool bDidSpill = false;
+				{
+					FScopeLock Lock(&GBodySetupRemapLock);
+					bDidSpill = PhysicsDiskCache::SpillLocked(BS, OneSpillBytes);
+				}
+				if (bDidSpill && OneSpillBytes > 0)
+				{
+					++SpilledCount;
+					SpilledBytesThisPass += static_cast<uint64>(OneSpillBytes);
+					SpilledSinceTrim += static_cast<uint64>(OneSpillBytes);
+					if (SpilledSinceTrim >= 32ULL * 1024ULL * 1024ULL)
+					{
+						SpilledSinceTrim = 0;
+						FMemory::Trim(false);
+					}
+					continue;
+				}
+			}
+#endif
 			const bool bHasCooked = BS->CookedFormatData.Contains(NAME_VotV_PhysXGeneric);
 			if (!bHasCooked) { continue; }
-			const bool bActive = ActiveBodySetups.Contains(BS);
 			FByteBulkData& Cooked = BS->CookedFormatData.GetFormat(NAME_VotV_PhysXGeneric);
 			const bool bCookedLoaded = !Cooked.IsLocked() && Cooked.IsBulkDataLoaded();
 			const int64 CookedBytes = bCookedLoaded ? FMath::Max<int64>(0, Cooked.GetBulkDataSize()) : 0;
@@ -1035,10 +1338,17 @@ namespace
 			}
 		}
 #if PLATFORM_ANDROID
+		if (SpilledSinceTrim > 0)
+		{
+			FMemory::Trim(false);
+		}
 		__android_log_print(ANDROID_LOG_INFO, "VotVMemory",
-			"MOBILE_PHYSICS_MEMORY: stage=%s activeSetups=%d clearedInactiveMeshes=%d flushedCooked=%d flushedCookedKiB=%llu activeLoadedCookedKiB=%llu inactiveLoadedCookedKiB=%llu",
+			"MOBILE_PHYSICS_MEMORY: stage=%s activeSetups=%d clearedInactiveMeshes=%d flushedCooked=%d flushedCookedKiB=%llu spilledNow=%d spilledNowKiB=%llu spilledTotalKiB=%llu restored=%d activeLoadedCookedKiB=%llu inactiveLoadedCookedKiB=%llu",
 			TCHAR_TO_UTF8(Reason), ActiveBodySetups.Num(), ClearedCount, FlushedCookedCount,
 			static_cast<unsigned long long>(FlushedCookedBytes / 1024),
+			SpilledCount, static_cast<unsigned long long>(SpilledBytesThisPass / 1024),
+			static_cast<unsigned long long>(PhysicsDiskCache::GTotalSpilledBytes / 1024),
+			PhysicsDiskCache::GRestoreCount,
 			static_cast<unsigned long long>(ActiveLoadedCookedBytes / 1024),
 			static_cast<unsigned long long>(InactiveLoadedCookedBytes / 1024));
 #endif
@@ -1084,6 +1394,7 @@ namespace
 			}
 		}
 
+		const int32 MinPcmBytes = 32 * 1024;
 		constexpr EObjectFlags SkipFlags = RF_ClassDefaultObject | RF_ArchetypeObject | RF_NeedLoad | RF_NeedPostLoad | RF_BeginDestroyed | RF_FinishDestroyed;
 		for (TObjectIterator<USoundWave> It; It; ++It)
 		{
@@ -1106,8 +1417,8 @@ namespace
 			{
 				continue;
 			}
-			// Only trim large uncompressed PCM buffers (>= 128 KiB), never tiny compressed ResourceData.
-			if (Wave->RawPCMData != nullptr && Wave->RawPCMDataSize >= 128 * 1024)
+			// Only trim uncompressed PCM buffers (>= 32 KiB in Low-RAM mode, >= 128 KiB normal), never tiny compressed ResourceData.
+			if (Wave->RawPCMData != nullptr && Wave->RawPCMDataSize >= MinPcmBytes)
 			{
 				State->Candidates.Add(Wave);
 			}
@@ -1119,7 +1430,8 @@ namespace
 		}
 
 		if (bWaitForAudio) { State->DoneEvent = FPlatformProcess::GetSynchEventFromPool(true); }
-		FAudioThread::RunCommandOnAudioThread([ADM, State, bWaitForAudio]()
+		const int32 MaxFreedWaves = 256;
+		FAudioThread::RunCommandOnAudioThread([ADM, State, bWaitForAudio, MinPcmBytes, MaxFreedWaves]()
 		{
 			if (!State->bAborted)
 			{
@@ -1146,7 +1458,6 @@ namespace
 
 				// Apply the cap after filtering live waves so they cannot crowd
 				// idle buffers out of every trim pass.
-				constexpr int32 MaxFreedWaves = 64;
 				for (const TWeakObjectPtr<USoundWave>& Candidate : State->Candidates)
 				{
 					if (State->bAborted || State->FreedCount >= MaxFreedWaves)
@@ -1157,7 +1468,7 @@ namespace
 					if (!Wave || PlayingWaves.Contains(Wave) || Wave->AudioDecompressor != nullptr ||
 						Wave->bLooping || Wave->VirtualizationMode != EVirtualizationMode::Disabled ||
 						Wave->DecompressionType == DTYPE_RealTime ||
-						!Wave->RawPCMData || Wave->RawPCMDataSize < 128 * 1024)
+						!Wave->RawPCMData || Wave->RawPCMDataSize < MinPcmBytes)
 					{
 						continue;
 					}
@@ -1309,6 +1620,7 @@ namespace
 		if (AvailableMB > 0 && AvailableMB < 780ULL)
 		{
 			MarkMobileLowMemoryPressure();
+			RecordMobileDiagEvent(TEXT("OOM_WARNING"), FString::Printf(TEXT("avail=%lluM"), AvailableMB), true);
 			DispatchLowMemoryTrim(TEXT("OSMemoryWarning"), true);
 		}
 #endif
@@ -1526,17 +1838,25 @@ public:
 			// Match Windows headroom (-3 dB instead of Android default -6 dB) and raise channel cap
 			// so dense maps like tutorial3 (95 active audio components) do not starve water/impact audio.
 			GConfig->SetFloat(TEXT("Audio"), TEXT("PlatformHeadroomDB"), -3.0f, GEngineIni);
-			GConfig->SetInt(TEXT("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings"), TEXT("AudioMaxChannels"), 64, GEngineIni);
+			const int32 TargetAudioChannels = IsMobileLowRamDevice() ? 32 : 64;
+			GConfig->SetInt(TEXT("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings"), TEXT("AudioMaxChannels"), TargetAudioChannels, GEngineIni);
 			if (IConsoleVariable* AudioChannelsVar = IConsoleManager::Get().FindConsoleVariable(TEXT("au.SetAudioChannelCount")))
 			{
-				AudioChannelsVar->Set(64, ECVF_SetByCode);
+				AudioChannelsVar->Set(TargetAudioChannels, ECVF_SetByCode);
 			}
-			UE_LOG(LogVotVMobile, Display, TEXT("ANDROID_AUDIO_CONFIG: device='%s' mixer='%s' -> AndroidAudio/AudioMixerAndroid (DisableAutomaticPrecache=1, Headroom=-3dB, MaxChannels=64)"),
-				*PreviousDevice, *PreviousMixer);
+			UE_LOG(LogVotVMobile, Display, TEXT("ANDROID_AUDIO_CONFIG: device='%s' mixer='%s' -> AndroidAudio/AudioMixerAndroid (DisableAutomaticPrecache=1, Headroom=-3dB, MaxChannels=%d)"),
+				*PreviousDevice, *PreviousMixer, TargetAudioChannels);
 		}
 		InitializeMobileCookedMaterialQuality();
-		ApplyMobileMemoryLimits(TEXT("StartupModule"), 32);
+		ApplyMobileMemoryLimits(TEXT("StartupModule"), 16);
 		InstallMobileVulkanPsoDiag();
+		RecordMobileEarlyBootStage("STARTUP_MODULE");
+#if PLATFORM_ANDROID_ARM64
+		if (UObjectInitialized() && UBodySetup::StaticClass() && UBodySetup::StaticClass()->GetDefaultObject(false))
+		{
+			BodySetupHook::Install();
+		}
+#endif
 #endif
 		EnsureSaveDirectoriesAndRecoverUnnamedSaves();
 		VotVMobileInputGuard::SanitizeAllPlayerInputs(TEXT("StartupModule"));
@@ -1585,6 +1905,9 @@ public:
 		ShutdownMobileSignalCache();
 		ShutdownMobileGraphicsBudget();
 #if PLATFORM_ANDROID
+		PhysicsDiskCache::Shutdown();
+		RecordMobileEarlyBootStage("CLEAN_EXIT");
+		MarkMobileDiagnosticsCleanExit();
 		if (bInstalledMemoryWarningHandler)
 		{
 			FPlatformMisc::SetMemoryWarningHandler(nullptr);
@@ -1678,6 +2001,7 @@ private:
 	void OnOutOfMemoryRequested()
 	{
 		MarkMobileLowMemoryPressure();
+		RecordMobileDiagEvent(TEXT("OOM_DELEGATE"), TEXT("OutOfMemoryDelegate"), true);
 		DispatchLowMemoryTrim(TEXT("OutOfMemoryDelegate"), false);
 	}
 
@@ -1688,8 +2012,13 @@ private:
 		HangFrameHandle = FCoreDelegates::OnBeginFrame.AddStatic(&MarkMobileHangFrame);
 #endif
 		FMobileHangStage HangStage("PostEngineInit");
+#if PLATFORM_ANDROID && PLATFORM_ANDROID_ARM64
+		BodySetupHook::Install();
+#endif
 		InstallMobileSaveCommit();
 		InitializeMobileRenderCandidates();
+		InitializeMobileDeviceDiagnosticsRuntime();
+		RecordMobileEarlyBootStage("POST_ENGINE_INIT");
 		InitializeMobileGraphicsBudget();
 		InitializeMobileSignalCache();
 		TickMobileSignalCache(true);
@@ -1770,15 +2099,35 @@ private:
 		}
 		FMobileHangStage HangStage("PostLoadMap");
 #if PLATFORM_ANDROID
+		const FString LoadedShortName = LoadedWorld ? LoadedWorld->GetName() : FString();
+		const bool bLoadedMenuOrPreLoad = LoadedShortName.Equals(TEXT("preLoad"), ESearchCase::IgnoreCase) ||
+			LoadedShortName.Equals(TEXT("menu"), ESearchCase::IgnoreCase);
+		const bool bLowRamPostLoad = IsMobileLowRamModeActive();
+		FPlatformAtomics::AtomicStore(&GDeferCatalogPhysicsMeshes, bLoadedMenuOrPreLoad ? 1 : 0);
 		if (LoadedWorld && LoadedWorld->IsGameWorld())
 		{
 			MemoryCheckpointWorld = LoadedWorld;
 			MemoryCheckpointStartSeconds = FPlatformTime::Seconds();
 			NextMemoryCheckpoint = 0;
+			bPendingMenuPropCleanup = false;
+			MenuCleanupStage = 0;
 			LogMobileMemoryCheckpoint("map_loaded", *LoadedWorld->GetName(), MemoryTravelId, 0.0);
+			RecordMobileDiagEvent(TEXT("MAP_LOAD"), LoadedWorld->GetName(), true);
+			if (LoadedShortName.Equals(TEXT("preLoad"), ESearchCase::IgnoreCase))
+			{
+				RecordMobileEarlyBootStage("PRELOAD_LOADED");
+			}
+			else if (LoadedShortName.Equals(TEXT("menu"), ESearchCase::IgnoreCase))
+			{
+				RecordMobileEarlyBootStage("MENU_LOADED");
+			}
+			else
+			{
+				RecordMobileEarlyBootStage("GAME_LOADED");
+			}
 		}
 #endif
-		ApplyMobileMemoryLimits(TEXT("PostLoadMap"), 32, true);
+		ApplyMobileMemoryLimits(TEXT("PostLoadMap"), bLoadedMenuOrPreLoad ? 16 : 32, true);
 		NotifyMobileGraphicsPostLoad();
 		LogMobileMemorySnapshot(LoadedWorld ? *FString::Printf(TEXT("MapLoaded:%s"), *LoadedWorld->GetName()) : TEXT("MapLoaded"));
 		const FPlatformMemoryStats Stats = FPlatformMemory::GetStats();
@@ -1800,7 +2149,20 @@ private:
 				LogMaterialsWithoutMobileShaderMap(LoadedWorld ? *LoadedWorld->GetName() : TEXT("PostLoadMap"));
 			}
 		}
+#if PLATFORM_ANDROID
+		// Evict ~480 MiB of ConstantQNRT signal blobs immediately after preLoad/menu (or Low-RAM / tight RAM map loads)
+		// instead of letting them sit uncompressed in RAM until the user presses Play.
+		const uint64 PostLoadAvailMB = FPlatformMemory::GetStats().AvailablePhysical / (1024ULL * 1024ULL);
+		if (!bAppInBackground && (bLoadedMenuOrPreLoad || bLowRamPostLoad || (PostLoadAvailMB > 0 && PostLoadAvailMB < 1024ULL)))
+		{
+			FMobileHangStage PostLoadSignalFlush("PostLoadSignalCacheFlush");
+			FlushMobileSignalCacheBeforeMapLoad(bLowRamPostLoad ? 14.0 : 10.0);
+		}
+		const bool bFullPostLoadTrim = bLoadedMenuOrPreLoad || bLowRamPostLoad;
+		TrimMobileMemory(TEXT("PostLoadMapImmediate"), (bAppInBackground || bLoadedMenuOrPreLoad || bLowRamPostLoad) ? 16 : 32, bFullPostLoadTrim, true);
+#else
 		TrimMobileMemory(TEXT("PostLoadMapImmediate"), bAppInBackground ? 16 : 32, false, true);
+#endif
 		FMemory::Trim(true);
 #if PLATFORM_ANDROID
 		if (LoadedWorld && LoadedWorld->IsGameWorld())
@@ -1819,6 +2181,7 @@ private:
 		++MemoryTravelId;
 		MemoryCheckpointWorld.Reset();
 		LogMobileMemoryCheckpoint("travel_begin", *Map, MemoryTravelId);
+		RecordMobileDiagEvent(TEXT("TRAVEL_BEGIN"), FPackageName::GetShortName(Map), true);
 #endif
 		if (!bLoadMapPausedWatchdog)
 		{
@@ -1833,12 +2196,18 @@ private:
 		bPendingPostLoadMemoryTrim = false;
 		ApplyMobileMemoryLimits(TEXT("PreLoadMap"), bAppInBackground ? 16 : 32, true);
 #if PLATFORM_ANDROID
+		const FString ShortMap = FPackageName::GetShortName(Map);
+		const bool bTargetIsMenuOrPreLoad = ShortMap.Equals(TEXT("preLoad"), ESearchCase::IgnoreCase) ||
+			ShortMap.Equals(TEXT("menu"), ESearchCase::IgnoreCase);
+		const bool bLowRamPreLoad = IsMobileLowRamModeActive();
+		// Allow on-demand PhysX mesh builds for playable maps; defer catalog StaticMesh::PostLoad builds on preLoad/menu.
+		FPlatformAtomics::AtomicStore(&GDeferCatalogPhysicsMeshes, bTargetIsMenuOrPreLoad ? 1 : 0);
+
 		const FPlatformMemoryStats SignalCheckStats = FPlatformMemory::GetStats();
-		const bool bFlushForMemory = (SignalCheckStats.AvailablePhysical > 0 && SignalCheckStats.AvailablePhysical <= 1024ULL * 1024ULL * 1024ULL);
-		if (!bAppInBackground && (bFlushForMemory || FPackageName::GetShortName(Map).Equals(TEXT("Untitled_1"), ESearchCase::IgnoreCase)))
+		if (!bAppInBackground)
 		{
 			FMobileHangStage SignalFlushStage("PreLoadSignalCacheFlush");
-			FlushMobileSignalCacheBeforeMapLoad(12.0);
+			FlushMobileSignalCacheBeforeMapLoad(bLowRamPreLoad ? 14.0 : 12.0);
 		}
 		if (!bAppInBackground &&
 			!IStreamingManager::HasShutdown() && IStreamingManager::Get().IsStreamingEnabled() &&
@@ -1847,7 +2216,8 @@ private:
 			const IConsoleVariable* Pool = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Streaming.PoolSize"));
 			const int32 TargetPoolMB = Pool ? Pool->GetInt() : 0;
 			const FPlatformMemoryStats Before = FPlatformMemory::GetStats();
-			if (TargetPoolMB > 0 && Before.AvailablePhysical > 0 && Before.AvailablePhysical <= 900ULL * 1024ULL * 1024ULL)
+			const uint64 MipTrimThreshold = bLowRamPreLoad ? (1536ULL * 1024ULL * 1024ULL) : (900ULL * 1024ULL * 1024ULL);
+			if (TargetPoolMB > 0 && (bLowRamPreLoad || (Before.AvailablePhysical > 0 && Before.AvailablePhysical <= MipTrimThreshold)))
 			{
 				constexpr int64 MiB = 1024 * 1024;
 				const int64 DropBytes = FMath::Clamp<int64>(GTexturePoolSize - int64(TargetPoolMB) * MiB, 32 * MiB, 160 * MiB);
@@ -1865,13 +2235,14 @@ private:
 		}
 #endif
 		LogMobileMemorySnapshot(*FString::Printf(TEXT("BeforeMap:%s"), *Map));
-		// Reclaim idle audio/physics/render-target/allocator memory before LoadMap peaks; force full GC if critically low RAM.
+		// Reclaim idle audio/physics/render-target/allocator memory before LoadMap peaks; force full GC on Low-RAM / menu / low avail.
 #if PLATFORM_ANDROID
-		const bool bCriticalPreLoadTrim = (SignalCheckStats.AvailablePhysical > 0 && SignalCheckStats.AvailablePhysical <= 768ULL * 1024ULL * 1024ULL);
+		const bool bCriticalPreLoadTrim = bLowRamPreLoad || bTargetIsMenuOrPreLoad ||
+			(SignalCheckStats.AvailablePhysical > 0 && SignalCheckStats.AvailablePhysical <= 900ULL * 1024ULL * 1024ULL);
+		TrimMobileMemory(TEXT("PreLoadMapTrim"), (bAppInBackground || bLowRamPreLoad) ? 16 : 32, bCriticalPreLoadTrim, true);
 #else
-		const bool bCriticalPreLoadTrim = false;
+		TrimMobileMemory(TEXT("PreLoadMapTrim"), bAppInBackground ? 16 : 32, false, true);
 #endif
-		TrimMobileMemory(TEXT("PreLoadMapTrim"), bAppInBackground ? 16 : 32, bCriticalPreLoadTrim, true);
 		FMemory::Trim(true);
 #if PLATFORM_ANDROID
 		LogMobileMemoryCheckpoint("travel_ready", *Map, MemoryTravelId);
@@ -2037,6 +2408,11 @@ private:
 
 		LastSyncedIconNames = NamesCount;
 		LastSyncedIconTexs = TexCount;
+		if (World->GetName().Equals(TEXT("menu"), ESearchCase::IgnoreCase))
+		{
+			bPendingMenuPropCleanup = true;
+			MenuPropCleanupAtSeconds = Now + 1.5;
+		}
 		UE_LOG(LogVotVMobile, Display,
 			TEXT("MOBILE_ICON_SYNC: world=%s names=%d texs=%d nonNullTexs=%d fins=%d hotbarRebuilt=%d equipRebuilt=%d invRefreshed=%d"),
 			*World->GetName(), NamesCount, TexCount, NonNullTexs, Fins, HotbarRebuilt, EquipRebuilt, InvRefreshed);
@@ -2057,17 +2433,26 @@ private:
 		{
 			PeriodicTrimWorld = World;
 			LastPeriodicTrimSeconds = Now;
-			NextPeriodicTrimCheck = Now + 5.0;
+			NextPeriodicTrimCheck = Now + (bIsMenu ? 2.5 : 5.0);
 		}
 		if (Now < NextPeriodicTrimCheck || bInMobileMemoryTrim) { return; }
 		NextPeriodicTrimCheck = Now + 5.0;
+		const bool bLowRamTrim = IsMobileLowRamModeActive();
 		const FPlatformMemoryStats Stats = FPlatformMemory::GetStats();
-		const bool bHighRss = Stats.UsedPhysical > (bIsMenu ? 1650ULL : 1950ULL) * 1024 * 1024;
-		const bool bLowAvailable = Stats.AvailablePhysical > 0 && Stats.AvailablePhysical <= 768ULL * 1024 * 1024;
+		const uint64 HighRssLimitMB = bLowRamTrim ? (bIsMenu ? 1200ULL : 1450ULL) : (bIsMenu ? 1650ULL : 1950ULL);
+		const bool bHighRss = Stats.UsedPhysical > HighRssLimitMB * 1024 * 1024;
+		const bool bLowAvailable = Stats.AvailablePhysical > 0 && Stats.AvailablePhysical <= (bLowRamTrim ? 650ULL : 768ULL) * 1024 * 1024;
 		if (bIsMenu && !bHighRss && !bLowAvailable) { return; }
 		if (!bHighRss && !bLowAvailable && Now - LastPeriodicTrimSeconds < 50.0) { return; }
 		LastPeriodicTrimSeconds = Now;
-		NextPeriodicTrimCheck = Now + 25.0;
+		NextPeriodicTrimCheck = Now + (bIsMenu ? 15.0 : 25.0);
+		if (bIsMenu && (bHighRss || bLowAvailable) && (Now - LastFullMenuGcSeconds) >= 20.0)
+		{
+			LastFullMenuGcSeconds = Now;
+			FlushMobileSignalCacheBeforeMapLoad(6.0);
+			TrimMobileMemory(TEXT("PeriodicMenuFullTrim"), 16, true, false);
+			return;
+		}
 		FMobileHangStage HangStage("PeriodicMobileMemoryTrim");
 		TGuardValue<bool> Guard(bInMobileMemoryTrim, true);
 		TrimIdleAudioResources(TEXT("Periodic"), false);
@@ -2125,6 +2510,28 @@ private:
 			bPendingPostLoadMemoryTrim = false;
 			TrimMobileMemory(TEXT("PostLoadMapSettled"), 32);
 		}
+#if PLATFORM_ANDROID
+		// Reclaim the +600 MiB propRenderer / signal-preview burst on menu right after it completes.
+		if (!bAppInBackground && IsValid(World) && World->GetName().Equals(TEXT("menu"), ESearchCase::IgnoreCase) &&
+			MemoryCheckpointWorld.Get() == World)
+		{
+			const double MenuAge = Now - MemoryCheckpointStartSeconds;
+			const bool bTriggeredByPropSync = bPendingMenuPropCleanup && Now >= MenuPropCleanupAtSeconds;
+			const bool bFallbackStage0 = (MenuCleanupStage == 0 && MenuAge >= 12.0);
+			const bool bFallbackStage1 = (MenuCleanupStage == 1 && MenuAge >= 22.0);
+			if (bTriggeredByPropSync || bFallbackStage0 || bFallbackStage1)
+			{
+				bPendingMenuPropCleanup = false;
+				if (bFallbackStage0) { MenuCleanupStage = 1; }
+				else if (bFallbackStage1) { MenuCleanupStage = 2; }
+				else if (MenuCleanupStage < 2) { ++MenuCleanupStage; }
+				FlushMobileSignalCacheBeforeMapLoad(8.0);
+				TrimMobileMemory(TEXT("MenuPropRenderTrim"), 16, true, false);
+				RecordMobileDiagEvent(TEXT("MENU_TRIM"), FString::Printf(TEXT("age=%.1fs stage=%d"), MenuAge, MenuCleanupStage));
+			}
+		}
+		TickMobileDeviceDiagnostics(IsValid(World) ? World->GetName() : FString(), Now);
+#endif
 		TickPeriodicMemoryTrim(World, Now);
 #if PLATFORM_ANDROID
 		TickMobileIconSync(World, Now);
@@ -2655,6 +3062,109 @@ private:
 		FMobilePerfScope Perf(EMobilePerfScope::PhysicsRepair);
 		constexpr EObjectFlags SkipFlags = RF_ClassDefaultObject | RF_ArchetypeObject | RF_NeedLoad | RF_NeedPostLoad | RF_NeedPostLoadSubobjects | RF_BeginDestroyed | RF_FinishDestroyed;
 
+#if PLATFORM_ANDROID && PLATFORM_ANDROID_ARM64
+		if (BodySetupHook::IsInstalled())
+		{
+			// Drain queued BodySetups without eagerly remapping ~2,300 unplaced catalog meshes.
+			// DetourCreatePhysicsMeshes remaps lazily on demand; here we only verify currently
+			// registered world components (e.g. 42 meshes on menu or 1,377 on Untitled_1).
+			(void)TakeMobileBodySetupsForRepair(false);
+			bRescanLoadedBodySetups = false;
+
+			TSet<UBodySetup*> ActiveBodySetups;
+			CollectActiveWorldBodySetups(ActiveBodySetups);
+
+			TSet<UBodySetup*> NewlyRepairedBodySetups;
+			bool bRepairedAnySkeletalBodySetup = false;
+			int32 BuiltMeshCount = 0;
+
+			const int32 PrevDefer = FPlatformAtomics::AtomicRead(&GDeferCatalogPhysicsMeshes);
+			for (UBodySetup* BS : ActiveBodySetups)
+			{
+				if (!IsValid(BS) || BS->HasAnyFlags(SkipFlags) || BS->IsUnreachable()) { continue; }
+				bool bHasPcBulk = false;
+				bool bIsSpilled = false;
+				{
+					FScopeLock Lock(&GBodySetupRemapLock);
+					bHasPcBulk = BS->CookedFormatData.Contains(NAME_VotV_PhysXPC);
+					bIsSpilled = PhysicsDiskCache::HasEntryLocked(BS);
+				}
+				const bool bNeedsBuild = !BS->bCreatedPhysicsMeshes;
+				if (!bHasPcBulk && !bIsSpilled && !bNeedsBuild) { continue; }
+
+				FPlatformAtomics::AtomicStore(&GDeferCatalogPhysicsMeshes, 0);
+				if (bIsSpilled)
+				{
+					FScopeLock Lock(&GBodySetupRemapLock);
+					PhysicsDiskCache::RestoreLocked(BS);
+				}
+				else if (bHasPcBulk)
+				{
+					RemapSingleBodySetupPhysXPC(BS, true, nullptr, false);
+				}
+				if (!BS->bCreatedPhysicsMeshes)
+				{
+					BS->CreatePhysicsMeshes();
+					++BuiltMeshCount;
+				}
+				NewlyRepairedBodySetups.Add(BS);
+				if (UObject* Outer = BS->GetOuter())
+				{
+					if (Outer->GetClass()->GetFName() == TEXT("PhysicsAsset"))
+					{
+						bRepairedAnySkeletalBodySetup = true;
+					}
+				}
+			}
+			FPlatformAtomics::AtomicStore(&GDeferCatalogPhysicsMeshes, PrevDefer);
+
+			if (NewlyRepairedBodySetups.Num() > 0)
+			{
+				int32 RecreatedCompCount = 0;
+				const int32 PrevDeferRecreate = FPlatformAtomics::AtomicRead(&GDeferCatalogPhysicsMeshes);
+				FPlatformAtomics::AtomicStore(&GDeferCatalogPhysicsMeshes, 0);
+				for (TObjectIterator<UPrimitiveComponent> CompIt; CompIt; ++CompIt)
+				{
+					UPrimitiveComponent* Comp = *CompIt;
+					if (!IsValid(Comp) || Comp->HasAnyFlags(SkipFlags) || Comp->IsUnreachable() ||
+						!Comp->IsRegistered() || !Comp->IsPhysicsStateCreated() || Comp->IsTemplate())
+					{
+						continue;
+					}
+					UBodySetup* CompBS = Comp->IsA<UShapeComponent>() ? nullptr : Comp->GetBodySetup();
+					bool bNeedsRecreate = (CompBS && NewlyRepairedBodySetups.Contains(CompBS));
+					if (!bNeedsRecreate && bRepairedAnySkeletalBodySetup)
+					{
+						if (const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(Comp))
+						{
+							if (UPhysicsAsset* PhysAsset = SkelComp->GetPhysicsAsset())
+							{
+								for (USkeletalBodySetup* SkelBS : PhysAsset->SkeletalBodySetups)
+								{
+									if (IsValid(SkelBS) && NewlyRepairedBodySetups.Contains(SkelBS))
+									{
+										bNeedsRecreate = true;
+										break;
+									}
+								}
+							}
+						}
+					}
+					if (bNeedsRecreate)
+					{
+						Comp->RecreatePhysicsState();
+						++RecreatedCompCount;
+					}
+				}
+				FPlatformAtomics::AtomicStore(&GDeferCatalogPhysicsMeshes, PrevDeferRecreate);
+				UE_LOG(LogVotVMobile, Display, TEXT("[VotV_Mobile] (%s) Active-only physics repair: active=%d repaired=%d built=%d recreated=%d deferredMenu=%d"),
+					Reason, ActiveBodySetups.Num(), NewlyRepairedBodySetups.Num(), BuiltMeshCount, RecreatedCompCount,
+					BodySetupHook::GDeferredMenuCount.GetValue());
+			}
+			return;
+		}
+#endif
+
 		TSet<UBodySetup*> NewlyRepairedBodySetups;
 		bool bRepairedAnySkeletalBodySetup = false;
 
@@ -2664,7 +3174,7 @@ private:
 		{
 			UBodySetup* BS = Entry.Get();
 			bool bNeedsRetry = false;
-			if (!RemapSingleBodySetupPhysXPC(BS, true, &bNeedsRetry))
+			if (!RemapSingleBodySetupPhysXPC(BS, true, &bNeedsRetry, true))
 			{
 				if (bNeedsRetry && IsValid(BS))
 				{
@@ -3017,7 +3527,7 @@ private:
 
 #if PLATFORM_ANDROID
 			const bool bIsPortalRT = IsValid(OwnerActor) && OwnerActor->GetClass()->GetPathName() == TEXT("/Game/objects/portal.portal_C");
-			constexpr int64 MaxNonPortalRTPixels = 1024LL * 512LL;
+			const int64 MaxNonPortalRTPixels = IsMobileLowRamModeActive() ? (512LL * 256LL) : (1024LL * 512LL);
 			const int64 PixelCount = int64(RT->SizeX) * int64(RT->SizeY);
 			if (!bIsPortalRT && PixelCount > MaxNonPortalRTPixels)
 			{
@@ -3214,6 +3724,10 @@ private:
 	int32 LastSyncedIconNames = 0;
 	int32 LastSyncedIconTexs = 0;
 	double NextIconSyncCheck = 0.0;
+	bool bPendingMenuPropCleanup = false;
+	double MenuPropCleanupAtSeconds = 0.0;
+	int32 MenuCleanupStage = 0;
+	double LastFullMenuGcSeconds = -100.0;
 #endif
 	bool bAppInBackground = false;
 	bool bPendingPostLoadMemoryTrim = false;

@@ -1,5 +1,7 @@
 #include "MobileSignalCache.h"
+#include "MobileGraphicsBudget.h"
 #include "MobilePerformanceProbe.h"
+#include "MobileRenderCandidates.h"
 #include "AudioAnalyzerNRT.h"
 #include "Async/Async.h"
 #include "ConstantQNRT.h"
@@ -8,6 +10,7 @@
 #include "HAL/CriticalSection.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformFilemanager.h"
+#include "HAL/PlatformMemory.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/UnrealMemory.h"
 #include "Kismet/KismetSystemLibrary.h"
@@ -22,6 +25,7 @@
 #include "UObject/ObjectKey.h"
 #include "UObject/Stack.h"
 #include "UObject/UObjectArray.h"
+#include "UObject/UObjectIterator.h"
 
 #if PLATFORM_ANDROID
 namespace
@@ -62,7 +66,7 @@ struct FSignalScratch
 
 	void ReleaseIfLarge()
 	{
-		constexpr SIZE_T MaxRetainedBytes = 4 * 1024 * 1024;
+		const SIZE_T MaxRetainedBytes = IsMobileLowRamModeActive() ? (1 * 1024 * 1024) : (4 * 1024 * 1024);
 		if (Raw.GetAllocatedSize() + Compressed.GetAllocatedSize() + Transformed.GetAllocatedSize() > MaxRetainedBytes)
 		{
 			Release();
@@ -97,7 +101,7 @@ struct FPreparedSignal
 };
 
 using FPreparedSignalPtr = TSharedPtr<FPreparedSignal, ESPMode::ThreadSafe>;
-constexpr int32 MaxConcurrentSignalJobs = 3;
+constexpr int32 MaxConcurrentSignalJobs = 2;
 struct FPendingSignalJob
 {
 	TWeakObjectPtr<UConstantQNRT> Object;
@@ -108,9 +112,15 @@ TArray<FPendingSignalJob> PendingJobs;
 FCriticalSection SignalDiskWriteMutex;
 TArray<FObjectKey> CompressionQueue;
 TSet<FObjectKey> QueuedSignals;
-int32 SignalDiscoveryIndex = 0;
-int32 SignalDiscoveryEnd = 0;
-double NextDiscoveryPass = 0.0;
+double NextSafetyDiscoveryPass = 0.0;
+
+int32 ComputeSignalWorkerSlots()
+{
+	const FPlatformMemoryStats MemStats = FPlatformMemory::GetStats();
+	const uint64 AvailMB = MemStats.AvailablePhysical / (1024ULL * 1024ULL);
+	// Under low or unknown available RAM, serialize compression to a single worker to avoid multi-worker scratch peaks.
+	return (AvailMB >= 1200ULL) ? MaxConcurrentSignalJobs : 1;
+}
 
 // Reversible byte-plane delta: exploit adjacent float bytes without quantizing
 // the original analysis. The serialized result is restored byte for byte.
@@ -299,24 +309,20 @@ void QueueSignal(UConstantQNRT* Object)
 	CompressionQueue.Add(Key);
 }
 
-void DiscoverSignals(double Now, double Deadline, int32 BatchSize = 2048)
+void DiscoverSignals(double Now, double Deadline)
 {
-	if (SignalDiscoveryIndex >= SignalDiscoveryEnd)
+	const bool bSafetyRescan = (Now >= NextSafetyDiscoveryPass);
+	if (bSafetyRescan)
 	{
-		if (Now < NextDiscoveryPass) { return; }
-		SignalDiscoveryIndex = 0;
-		SignalDiscoveryEnd = GUObjectArray.GetObjectArrayNum();
-		NextDiscoveryPass = Now + 1.0;
+		NextSafetyDiscoveryPass = Now + 15.0;
 	}
-	const int32 Stop = FMath::Min(SignalDiscoveryIndex + BatchSize, SignalDiscoveryEnd);
-	while (SignalDiscoveryIndex < Stop && FPlatformTime::Seconds() < Deadline)
+	TSet<TWeakObjectPtr<UConstantQNRT>> Discovered = TakeMobileConstantQNRTsForCache(bSafetyRescan);
+	for (const TWeakObjectPtr<UConstantQNRT>& WeakSig : Discovered)
 	{
-		const FUObjectItem* Item = GUObjectArray.IndexToObject(SignalDiscoveryIndex++);
-		if (!Item || !Item->Object || Item->IsUnreachable() || Item->IsPendingKill()) { continue; }
-		UObject* Object = static_cast<UObject*>(Item->Object);
-		if (!Object->HasAnyFlags(RF_NeedInitialization) && !Object->HasAnyInternalFlags(EInternalObjectFlags::AsyncLoading))
+		if (FPlatformTime::Seconds() >= Deadline) { break; }
+		if (UConstantQNRT* Sig = WeakSig.Get())
 		{
-			QueueSignal(Cast<UConstantQNRT>(Object));
+			QueueSignal(Sig);
 		}
 	}
 }
@@ -339,7 +345,9 @@ FPreparedSignal PrepareSignal(FSignalResultPtr Result, const FString& DiskPath)
 	Entry.ByteDelta = true;
 	TransformBytes(Raw, Transformed, false);
 	TArray<uint8> Compressed;
-	if (!CompressBytes(Transformed, Compressed)) { return Work; }
+	const bool bCompressedOk = CompressBytes(Transformed, Compressed);
+	Transformed.Empty();
+	if (!bCompressedOk) { return Work; }
 	if (int64(Compressed.Num()) * 100 >= int64(Entry.RawSize) * 95)
 	{
 		Work.Status = EPreparedStatus::PoorRatio;
@@ -362,19 +370,26 @@ FPreparedSignal PrepareSignal(FSignalResultPtr Result, const FString& DiskPath)
 			bIoOk = Offset >= 0 && WriterHandle->Write(Compressed.GetData(), Compressed.Num()) &&
 				WriterHandle->Seek(Offset) && WriterHandle->Read(Readback.GetData(), Readback.Num());
 		}
-		if (bIoOk &&
-			DecodeCompressed(Readback.GetData(), Readback.Num(), Entry.RawSize, true, Verified, Transformed) &&
-			FMemory::Memcmp(Raw.GetData(), Verified.GetData(), Raw.Num()) == 0)
+		if (bIoOk)
 		{
-			Entry.StoredOnDisk = true;
-			Entry.DiskOffset = Offset;
+			const bool bDecoded = DecodeCompressed(Readback.GetData(), Readback.Num(), Entry.RawSize, true, Verified, Transformed);
+			Readback.Empty();
+			Transformed.Empty();
+			if (bDecoded && FMemory::Memcmp(Raw.GetData(), Verified.GetData(), Raw.Num()) == 0)
+			{
+				Entry.StoredOnDisk = true;
+				Entry.DiskOffset = Offset;
+				Compressed.Empty();
+			}
+			else { Work.bDiskWriteFailed = true; }
 		}
 		else { Work.bDiskWriteFailed = true; }
 	}
 	if (!Entry.StoredOnDisk)
 	{
-		if (!DecodeCompressed(Compressed.GetData(), Compressed.Num(), Entry.RawSize, true, Verified, Transformed) ||
-			FMemory::Memcmp(Raw.GetData(), Verified.GetData(), Raw.Num()) != 0) { return Work; }
+		const bool bDecoded = DecodeCompressed(Compressed.GetData(), Compressed.Num(), Entry.RawSize, true, Verified, Transformed);
+		Transformed.Empty();
+		if (!bDecoded || FMemory::Memcmp(Raw.GetData(), Verified.GetData(), Raw.Num()) != 0) { return Work; }
 		Entry.CompressedFallback = MoveTemp(Compressed);
 		Entry.CompressedFallback.Shrink();
 	}
@@ -382,7 +397,7 @@ FPreparedSignal PrepareSignal(FSignalResultPtr Result, const FString& DiskPath)
 	return Work;
 }
 
-int32 CommitPreparedSignals()
+int32 CommitPreparedSignals(bool bEvictImmediately = false, int32* OutEvictedCount = nullptr, int64* OutEvictedBytes = nullptr)
 {
 	int32 Committed = 0;
 	for (int32 Index = PendingJobs.Num() - 1; Index >= 0; --Index)
@@ -415,7 +430,12 @@ int32 CommitPreparedSignals()
 		Prepared.Entry.LastUsed = FPlatformTime::Seconds();
 		{
 			FScopeLock Lock(&SignalCacheMutex);
-			Entries.Add(Job.Key, MoveTemp(Prepared.Entry));
+			FSignalEntry& Added = Entries.Add(Job.Key, MoveTemp(Prepared.Entry));
+			if (bEvictImmediately && Added.Resident && EvictLocked(Added))
+			{
+				if (OutEvictedCount) { ++(*OutEvictedCount); }
+				if (OutEvictedBytes) { *OutEvictedBytes += Added.RawSize; }
+			}
 		}
 		++Committed;
 	}
@@ -503,10 +523,24 @@ void TickMobileSignalCache(bool ForceScan)
 #if PLATFORM_ANDROID
 	if (!IsInGameThread() || !OriginalRaw) { return; }
 	const double Now = FPlatformTime::Seconds();
+	const bool bLowRam = IsMobileLowRamModeActive();
+	const uint64 AvailMB = FPlatformMemory::GetStats().AvailablePhysical / (1024ULL * 1024ULL);
+	const bool bImmediateEvict = bLowRam || (AvailMB > 0 && AvailMB < 1100ULL);
 	const bool bHasBacklog = (CompressionQueue.Num() > 0 || PendingJobs.Num() > 0);
-	const double Deadline = Now + (bHasBacklog ? 0.008 : 0.003);
+	const double Deadline = Now + (bHasBacklog ? (bImmediateEvict ? 0.012 : 0.006) : 0.0015);
 	if (IsGarbageCollecting()) { return; }
-	const int32 CommittedCount = PendingJobs.Num() > 0 ? CommitPreparedSignals() : 0;
+	static int64 TickEvictedSinceTrim = 0;
+	int64 BatchEvictedBytes = 0;
+	const int32 CommittedCount = PendingJobs.Num() > 0 ? CommitPreparedSignals(bImmediateEvict, nullptr, &BatchEvictedBytes) : 0;
+	if (BatchEvictedBytes > 0)
+	{
+		TickEvictedSinceTrim += BatchEvictedBytes;
+		if (TickEvictedSinceTrim >= 24 * 1024 * 1024)
+		{
+			TickEvictedSinceTrim = 0;
+			FMemory::Trim(false);
+		}
+	}
 	if (!Enabled.GetValueOnGameThread())
 	{
 		if (Now < NextScan) { return; }
@@ -520,7 +554,8 @@ void TickMobileSignalCache(bool ForceScan)
 	{
 		int64 Resident = 0, TotalRaw = 0, TotalCompressedRam = 0, TotalCompressedDisk = 0;
 		int32 TotalEntries = 0, SnapshotRestores = 0, SnapshotSmall = 0, SnapshotRatio = 0, SnapshotCodecFail = 0, SnapshotDiskErrors = 0;
-		const int64 Limit = int64(FMath::Max(1, Budget.GetValueOnGameThread())) * 1024 * 1024;
+		const int32 TargetBudgetMB = bLowRam ? FMath::Min(4, FMath::Max(1, Budget.GetValueOnGameThread())) : FMath::Max(1, Budget.GetValueOnGameThread());
+		const int64 Limit = int64(TargetBudgetMB) * 1024 * 1024;
 		{
 			FScopeLock Lock(&SignalCacheMutex);
 			TArray<FSignalEntry*> Candidates;
@@ -569,8 +604,9 @@ void TickMobileSignalCache(bool ForceScan)
 				Resident / 1048576.0, SnapshotRestores, SnapshotSmall, SnapshotRatio, SnapshotCodecFail, SnapshotDiskErrors);
 		}
 	}
-	if (CompressionQueue.Num() < MaxConcurrentSignalJobs * 4) { DiscoverSignals(Now, Deadline, 2048); }
-	ScheduleCompressions(Deadline, MaxConcurrentSignalJobs);
+	const int32 WorkerSlots = ComputeSignalWorkerSlots();
+	if (CompressionQueue.Num() < WorkerSlots * 4) { DiscoverSignals(Now, Deadline); }
+	ScheduleCompressions(Deadline, WorkerSlots);
 #endif
 }
 
@@ -581,35 +617,43 @@ void FlushMobileSignalCacheBeforeMapLoad(double MaxWaitSeconds)
 	const double Start = FPlatformTime::Seconds();
 	const double HardDeadline = Start + FMath::Max(0.25, MaxWaitSeconds);
 
-	// Full GUObjectArray sweep to enqueue every already-loaded signal before draining workers.
-	const int32 TotalObjects = GUObjectArray.GetObjectArrayNum();
-	for (int32 Index = 0; Index < TotalObjects; ++Index)
+	// Targeted ConstantQNRT iteration (avoids scanning the full GUObjectArray).
+	for (TObjectIterator<UConstantQNRT> It; It; ++It)
 	{
-		const FUObjectItem* Item = GUObjectArray.IndexToObject(Index);
-		if (!Item || !Item->Object || Item->IsUnreachable() || Item->IsPendingKill()) { continue; }
-		UObject* Object = static_cast<UObject*>(Item->Object);
-		if (!Object->HasAnyFlags(RF_NeedInitialization) && !Object->HasAnyInternalFlags(EInternalObjectFlags::AsyncLoading))
+		UConstantQNRT* Sig = *It;
+		if (IsValid(Sig) && !Sig->HasAnyFlags(RF_NeedInitialization) && !Sig->HasAnyInternalFlags(EInternalObjectFlags::AsyncLoading))
 		{
-			QueueSignal(Cast<UConstantQNRT>(Object));
+			QueueSignal(Sig);
 		}
 	}
-	SignalDiscoveryIndex = TotalObjects;
-	SignalDiscoveryEnd = TotalObjects;
-	NextDiscoveryPass = HardDeadline + 1.0;
+	NextSafetyDiscoveryPass = HardDeadline + 15.0;
 
+	int32 EvictedCount = 0;
+	int64 EvictedBytes = 0;
+	int64 EvictedSinceTrim = 0;
+	const int32 WorkerSlots = ComputeSignalWorkerSlots();
 	while ((PendingJobs.Num() > 0 || CompressionQueue.Num() > 0) && FPlatformTime::Seconds() < HardDeadline)
 	{
-		ScheduleCompressions(HardDeadline, MaxConcurrentSignalJobs);
-		const int32 Committed = CommitPreparedSignals();
+		ScheduleCompressions(HardDeadline, WorkerSlots);
+		int64 BatchEvictedBytes = 0;
+		const int32 Committed = CommitPreparedSignals(true, &EvictedCount, &BatchEvictedBytes);
+		if (BatchEvictedBytes > 0)
+		{
+			EvictedBytes += BatchEvictedBytes;
+			EvictedSinceTrim += BatchEvictedBytes;
+			if (EvictedSinceTrim >= 24 * 1024 * 1024)
+			{
+				EvictedSinceTrim = 0;
+				FMemory::Trim(false);
+			}
+		}
 		if (Committed == 0 && PendingJobs.Num() > 0)
 		{
 			FPlatformProcess::Sleep(0.002f);
 		}
 	}
-	CommitPreparedSignals();
+	CommitPreparedSignals(true, &EvictedCount, &EvictedBytes);
 
-	int32 EvictedCount = 0;
-	int64 EvictedBytes = 0;
 	int32 TotalEntries = 0;
 	{
 		FScopeLock Lock(&SignalCacheMutex);
@@ -625,6 +669,10 @@ void FlushMobileSignalCacheBeforeMapLoad(double MaxWaitSeconds)
 		TotalEntries = Entries.Num();
 	}
 	Scratch.Release();
+	if (EvictedBytes > 0)
+	{
+		FMemory::Trim(false);
+	}
 
 	UE_LOG(LogTemp, Display,
 		TEXT("MOBILE_SIGNAL_CACHE_PRELOAD_FLUSH: elapsedMs=%.1f entries=%d evicted=%d evictedMB=%.1f remainingQueue=%d inFlight=%d"),
@@ -650,8 +698,7 @@ void ShutdownMobileSignalCache()
 	PendingJobs.Reset();
 	CompressionQueue.Reset();
 	QueuedSignals.Reset();
-	SignalDiscoveryIndex = SignalDiscoveryEnd = 0;
-	NextDiscoveryPass = 0.0;
+	NextSafetyDiscoveryPass = 0.0;
 	FScopeLock Lock(&SignalCacheMutex);
 	// At process exit no getter can run again; decoding the whole library here
 	// would needlessly recreate the exact peak this cache is avoiding.
